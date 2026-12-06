@@ -32,6 +32,16 @@
     並べ替え        銘柄を選んで「↑」「↓」ボタン
     銘柄の削除      銘柄を選んで「削除」ボタン、または Delete キー(図形は残る)
     右クリック      銘柄のメニュー(上へ・下へ・グループから削除・グループに追加・コードをコピー。gui_menu.py)
+    表示の切り替え  左上の「個別」「グループ」。
+                    個別        右にチャートを 1 銘柄ずつ出す(前からの表示)
+                    グループ    選んだグループの銘柄のミニチャート(core_thumbnails.py)を、一覧と同じ順に
+                                格子に並べる(gui_thumbgrid.py。スクリーニングのサムネイル一覧と同じ部品)。
+                                合図の日がないので ▼ の印は付けない(期間の終わりは最新のデータの日)。
+                                列数(1 - 3)はスクリーニングと共通の全体設定(settings.json の thumbnail_columns)。
+                                画像か「チャートへ」で、その銘柄を選んで個別の表示に切り替える
+    印              グループの表示で、♥ ハート / ▲ 上げ / ▼ 下げ を付け外しする(いいね は出さない)。
+                    上げと下げはどちらか 1 つ(もう一度押すと外れる)。印は銘柄ごとに watchlist.json の
+                    marks に保存し、次の起動でも残る(同じ銘柄なら、どのグループでも同じ印)
 """
 
 import math
@@ -43,17 +53,22 @@ from tkinter import messagebox, simpledialog, ttk
 from gui_theme import apply_theme
 from core_chartstore import migrate_drawings
 from gui_chart import DISPLAY_KEYS, ChartFrame
-from core_settings import app_title, load_settings, update_settings
+from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, load_settings, update_settings
+from core_thumbnails import current_style
 from core_gather import csv_path_for, load_saved
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
-    WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, move_code, name_error, parse_groups,
-    read_watchlist, remove_codes, rename_group, watchlist_mtime, write_selected,
+    WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
+    parse_groups, parse_marks, read_watchlist, remove_codes, rename_group, set_marks, watchlist_mtime,
+    write_selected,
 )
 from gui_menu import SHOWING, MenuAction, bind_tree, popup_stock_menu
+from gui_thumbgrid import ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import StockSearchBox
 
 LIST_WIDTH = 400      # 一覧の最初の幅(ピクセル)
+MODES = ("個別", "グループ")  # 右側の表示(チャート 1 銘柄 / グループのサムネイル)
+GRID_MARKS = ("heart", "up", "down")  # グループの表示で出す印(いいね は出さない)
 
 # 一覧の列(列の名前 -> (見出し、幅、文字の寄せ方))
 LIST_COLUMNS = {
@@ -94,6 +109,10 @@ class WatchlistFrame(ttk.Frame):
         self.groups = parse_groups(data.get("groups"))
         self.group_index = 0
         self.quotes: dict[str, tuple[str, str]] = {}  # コード -> (終値、前日比) の表示
+        # 銘柄の印(コード -> {heart / up / down})。watchlist.json の marks に保存する。
+        # サムネイルの格子と同じ辞書を使うので、入れ替えずに中身を変える
+        self.marks: dict[str, set[str]] = parse_marks(data.get("marks"))
+        self.thumb_style = current_style()  # サムネイルの描き方(全体設定の色など。起動時に 1 回決める)
         # 他のプログラム(銘柄比較・fina_asset.py など)が変えたかを見るための、読んだときの更新時刻
         self.saved_mtime = watchlist_mtime()
 
@@ -102,13 +121,20 @@ class WatchlistFrame(ttk.Frame):
         left = ttk.Frame(panes, width=LIST_WIDTH)
         left.pack_propagate(False)
         self._build_group_bar(left)
+        self._build_mode_bar(left)
         self._build_list(left)
         self._build_search(left)
         if isinstance(data.get("chart"), dict):
             migrate_chart_state(data["chart"])
-        self.chart = ChartFrame(panes)
+        # 右側は、チャート(個別)とサムネイルの格子(グループ)を入れ替えて出す
+        right = ttk.Frame(panes)
+        self.chart = ChartFrame(right)
+        self.chart.pack(fill="both", expand=True)
+        self.grid_view = ThumbnailGrid(right, on_open=self._open_chart_of, on_toggle=self._toggle_mark,
+                                       on_menu=self._on_grid_menu, columns=int(self.columns_var.get()),
+                                       marks=GRID_MARKS, chart_button=True)
         panes.add(left, weight=0)
-        panes.add(self.chart, weight=1)
+        panes.add(right, weight=1)
 
         # 前回の状態に戻す(チャートの表示と図形は、銘柄を選んだときに charts/ から読まれる)
         selected = data.get("selected") if isinstance(data.get("selected"), dict) else {}
@@ -136,6 +162,22 @@ class WatchlistFrame(ttk.Frame):
         self.group_box.bind("<<ComboboxSelected>>", lambda e: self._on_group_selected())
         for text, command in (("新規", self.new_group), ("名前変更", self.rename_group), ("削除", self.delete_group)):
             ttk.Button(bar, text=text, width=len(text) * 2 + 1, command=command).pack(side="left", padx=(0, 2))
+
+    def _build_mode_bar(self, parent):
+        """右側の表示(個別・グループ)と、グループの表示の列数。"""
+        bar = ttk.Frame(parent)
+        bar.pack(side="top", fill="x", padx=4, pady=(6, 0))
+        ttk.Label(bar, text="表示").pack(side="left", padx=(0, 6))
+        self.mode_var = tk.StringVar(value=MODES[0])
+        for mode in MODES:
+            ttk.Radiobutton(bar, text=mode, value=mode, variable=self.mode_var, command=self._show_mode).pack(
+                side="left", padx=(0, 8))
+        ttk.Label(bar, text="列").pack(side="left", padx=(8, 4))
+        self.columns_var = tk.StringVar(value=str(current_settings().thumbnail_columns))
+        box = ttk.Combobox(bar, textvariable=self.columns_var, values=[str(n) for n in THUMBNAIL_COLUMN_CHOICES],
+                           state="readonly", width=3)
+        box.pack(side="left")
+        box.bind("<<ComboboxSelected>>", lambda e: self._on_columns())
 
     def _build_search(self, parent):
         self.search = StockSearchBox(
@@ -234,6 +276,12 @@ class WatchlistFrame(ttk.Frame):
         except (OSError, ValueError):
             return  # 読めないときは、今の表示のまま(次に戻ってきたときにもう一度試す)
         self.saved_mtime = mtime
+        marks = load_marks()
+        if marks != self.marks:  # 印も読み直す(同じ辞書の中身を入れ替える。格子と共有しているので)
+            self.marks.clear()
+            self.marks.update(marks)
+            if groups == self.groups:
+                self._refresh_grid()
         if groups == self.groups:
             return
         selected = self.tree.selection()
@@ -368,6 +416,8 @@ class WatchlistFrame(ttk.Frame):
         self.status_var.set(
             "" if codes else "「銘柄の追加」欄に銘柄コードまたは銘柄名を入力して、銘柄を登録してください。",
         )
+        if self.mode_var.get() == MODES[1]:
+            self._refresh_grid()
         if codes:
             code = select if select in codes else codes[0]
             self.tree.selection_set(code)
@@ -386,7 +436,82 @@ class WatchlistFrame(ttk.Frame):
             )
         elif code != self.chart.code:
             self.chart.set_code(code)
+        self.grid_view.select(code, see=self.mode_var.get() == MODES[1])
         self.save()
+
+    # ---- グループの表示(サムネイル) ----
+
+    def _show_mode(self) -> None:
+        """右側を、チャート(個別)とサムネイルの格子(グループ)で入れ替える。"""
+        if self.mode_var.get() == MODES[1]:
+            self.chart.pack_forget()
+            self.grid_view.pack(fill="both", expand=True)
+            self._refresh_grid()
+        else:
+            self.grid_view.cancel_generation()
+            self.grid_view.pack_forget()
+            self.chart.pack(fill="both", expand=True)
+
+    def _refresh_grid(self) -> None:
+        """選択中のグループの銘柄を、一覧と同じ順に格子に並べ、まだない画像を作り始める。"""
+        codes = self.group["codes"]
+        items = []
+        for code in codes:
+            close, change = self._quote(code)
+            detail = "株価データがありません" if close == "データなし" else f"終値 {close}  {change}".rstrip()
+            items.append(ThumbItem(code, f"{self._stock_name(code)}({code})".lstrip(), detail))
+        self.grid_view.set_items(items, self.marks, "このグループには銘柄がありません。")
+        selected = self.tree.selection()
+        self.grid_view.select(selected[0] if selected else None)
+        missing = self.grid_view.missing(codes)
+        if not missing:
+            return
+
+        def progress(done: int, total: int) -> None:
+            self.status_var.set(f"サムネイルを作成中: {done} / {total} 銘柄")
+
+        def finished() -> None:
+            self.status_var.set("")
+
+        # 合図の日がないので None(▼ の印を付けない。期間の終わりは最新のデータの日)
+        self.grid_view.generate([(code, None) for code in missing], self.thumb_style, on_progress=progress,
+                                on_done=finished)
+
+    def _on_columns(self) -> None:
+        """サムネイルの列数を変え、全体設定(settings.json。スクリーニングと共通)に保存する。"""
+        columns = int(self.columns_var.get())
+        self.grid_view.set_columns(columns)
+        try:
+            update_settings(thumbnail_columns=columns)
+        except OSError as e:
+            self.status_var.set(f"列数を settings.json に保存できません: {e}")
+
+    def _toggle_mark(self, code: str, mark: str) -> None:
+        """印を付け外しして、watchlist.json に保存する(上げと下げはどちらか 1 つ)。"""
+        try:
+            marks = set_marks(code, toggled(self.marks.get(code, set()), mark))
+        except (OSError, ValueError) as e:
+            messagebox.showerror("fina_watchlist", f"{WATCHLIST_PATH.name} に保存できません。\n{e}", parent=self)
+            return
+        self.saved_mtime = watchlist_mtime()
+        self.marks.clear()
+        self.marks.update(marks)
+        self.grid_view.update_marks(code)
+
+    def _open_chart_of(self, code: str) -> None:
+        """サムネイルの画像・「チャートへ」で、その銘柄を選んで個別の表示(右にチャート)に切り替える。"""
+        if code in self.group["codes"]:
+            self.tree.selection_set(code)
+            self.tree.see(code)
+        self.mode_var.set(MODES[0])
+        self._show_mode()
+
+    def _on_grid_menu(self, event, code: str) -> None:
+        """サムネイルの右クリック。一覧と同じ共通のメニュー(チャートを開く・グループに追加・コードをコピー)。"""
+        if code in self.group["codes"]:
+            self.tree.selection_set(code)
+        popup_stock_menu(event.widget, event, codes=[code], app_name="fina_watchlist",
+                         open_chart=lambda: self._open_chart_of(code), on_message=self.status_var.set)
 
 
 def main() -> int:

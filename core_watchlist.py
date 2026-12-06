@@ -6,6 +6,16 @@
 複数のプログラムを同時に開いていても変更を消さないよう、グループや銘柄を変えるときは
 update_groups()(とそれを使う関数)で、毎回ファイルを読み直してから変えて保存する。
 
+ファイルの形:
+    {"version": 1,
+     "groups": [{"name": "ウォッチリスト", "codes": ["7203", "6758"]}, ...],
+     "selected": {"group": "ウォッチリスト", "code": "7203"},
+     "marks": {"7203": ["heart", "up"], ...}}
+marks はウォッチリストのサムネイルで付けた印(銘柄ごと。どのグループでも同じ。heart / up / down)。
+後から足した項目で、ないファイルも読める。印のない銘柄は書かない。
+どの関数も、知らない項目(marks など)はファイルにそのまま残す(fina_compare など、印を使わない
+プログラムがグループを変えても、印は消えない)。
+
 使い方(他のプログラムから):
     added = add_codes("ウォッチリスト", ["7203", "6758"])
     codes = watched_codes()
@@ -21,6 +31,7 @@ WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 FORMAT_VERSION = 1
 DEFAULT_GROUP = "ウォッチリスト"  # グループが 1 つもないときに作るグループの名前
 RESERVED_NAMES = ("保有資産",)    # 銘柄比較の固定のグループの名前(ここでは作れない)
+MARK_NAMES = ("heart", "like", "up", "down")  # 保存できる印の名前(gui_thumbgrid.MARKS と同じ)
 
 
 def read_watchlist() -> dict:
@@ -227,6 +238,44 @@ def write_selected(group_name: str, code: str | None) -> None:
     data["selected"] = {"group": group_name, "code": code}
     data.pop("chart", None)  # 前の版の図形などは、起動時に charts/ へ引き継ぎ済み
     write_watchlist(data)
+
+
+def parse_marks(saved) -> dict[str, set[str]]:
+    """保存されていた印を {コード: {印, ...}} に直す。知らない印や形の違うものは除く。"""
+    marks = {}
+    for code, names in saved.items() if isinstance(saved, dict) else ():
+        if isinstance(code, str) and code and isinstance(names, list):
+            on = {n for n in names if n in MARK_NAMES}
+            if on:
+                marks[code] = on
+    return marks
+
+
+def load_marks() -> dict[str, set[str]]:
+    """銘柄の印。ファイルがない・読めないときは空。"""
+    try:
+        return parse_marks(read_watchlist().get("marks"))
+    except (OSError, ValueError):
+        return {}
+
+
+def set_marks(code: str, marks: set[str]) -> dict[str, set[str]]:
+    """銘柄の印を marks にして保存する(ファイルを読み直してから変える)。変えたあとの全銘柄の印を返す。
+
+    ファイルが壊れているときは ValueError、読み書きできないときは OSError。
+    """
+    data = read_watchlist()
+    all_marks = parse_marks(data.get("marks"))
+    on = {m for m in marks if m in MARK_NAMES}
+    if on:
+        all_marks[code] = on
+    else:
+        all_marks.pop(code, None)
+    data["version"] = FORMAT_VERSION
+    data["groups"] = parse_groups(data.get("groups"))
+    data["marks"] = {c: [m for m in MARK_NAMES if m in names] for c, names in all_marks.items()}
+    write_watchlist(data)
+    return all_marks
 
 
 def watched_codes() -> list[str]:

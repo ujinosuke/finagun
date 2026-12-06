@@ -44,7 +44,7 @@
                     (次のスクリーニングで消える)。「印で絞り込み」で、印のある銘柄だけを出せる。
                     「ハートをウォッチリストへ」で、ハートの銘柄をウォッチリストのグループに足す
 
-判定は 1 銘柄ごとに独立しているので、複数のプロセスに分けて同時に行う。サムネイルの作成も同じ。
+判定は 1 銘柄ごとに独立しているので、複数のプロセスに分けて同時に行う。サムネイルの作成も同じ(gui_thumbgrid)。
 """
 
 import math
@@ -57,7 +57,6 @@ import tkinter as tk
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 import numpy as np
@@ -71,14 +70,14 @@ from core_strategies import (
     BUILTIN_SETS, DEFAULT_FRESHNESS, MAX_FRESHNESS, ConditionSet, RuleStrategy, all_strategies, load_user_presets,
     save_user_presets,
 )
-from core_thumbnails import ThumbnailStyle, cached_path, current_style, make_thumbnail
+from core_thumbnails import current_style
 from core_watchlist import WATCHLIST_PATH, add_codes
 from gui_chart import ChartFrame
 from gui_conditionset import ConditionSetEditor
 from gui_theme import PAD, apply_theme
 from gui_help import attach as attach_help, attach_headings
 from gui_menu import bind_tree, popup_stock_menu
-from gui_thumbgrid import MARKS, ThumbItem, ThumbnailGrid
+from gui_thumbgrid import MARKS, ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import add_to_watchlist, ask_watchlist_group
 
 # 市場の選択肢(表示名 -> 「市場・商品区分」の先頭の文字)。先頭が最初に選ばれる。
@@ -196,19 +195,6 @@ def judge(condition_set: ConditionSet, code: str) -> Judgement:
         return Judgement(code, error=f"{type(e).__name__}: {e}")
 
 
-def thumbnail_job(style: ThumbnailStyle, item: tuple[str, pd.Timestamp | None]) -> tuple[str, str | None]:
-    """1 銘柄のサムネイルを作り、(コード, PNG の場所) を返す。作れなければ場所は None。
-
-    別のプロセスで動かすので、例外は外に出さない。
-    """
-    code, signal_date = item
-    try:
-        path = make_thumbnail(code, signal_date, style)
-    except Exception:  # noqa: BLE001  壊れた CSV など。その銘柄は画像なしにして次へ進む
-        path = None
-    return code, None if path is None else str(path)
-
-
 def open_compare(group: str) -> None:
     """銘柄比較(fina_compare.py)を、ウォッチリストのグループを選んだ状態で開く。"""
     executable, flags = sys.executable, 0
@@ -241,12 +227,8 @@ class ScreeningFrame(ttk.Frame):
         self.sort_column, self.sort_reverse = "signal_date", True
         # 印(コード -> 付いている印の集まり)。一覧とサムネイルで共有する。その回の結果の中だけで、保存しない
         self.marks: dict[str, set[str]] = {}
-        # サムネイル(コード -> PNG の場所。作れなかった銘柄は None)。スクリーニングをやり直すと空にする
-        self.thumbs: dict[str, Path | None] = {}
-        self.thumb_queue = queue.Queue()      # サムネイルを作るスレッドから画面への受け渡し
-        self.thumb_cancel = threading.Event()
-        self.thumb_running = False
-        self.thumb_style = current_style()    # 全体設定の色など(起動時に 1 回決める)
+        # サムネイルの描き方(全体設定の色など。起動時に 1 回決める)。作った画像は格子(grid_view.images)が持つ
+        self.thumb_style = current_style()
         self.summary = ""                     # 結果のまとめ(サムネイルを作り終えたら、状態の欄に戻す)
 
         panes = ttk.PanedWindow(self, orient="horizontal")
@@ -505,8 +487,8 @@ class ScreeningFrame(ttk.Frame):
             return
         self.results, self.total, self.scanned = [], len(codes), condition_set
         # 印とサムネイルは、その回の結果だけのもの。作っている途中のサムネイルも止める
-        self.marks, self.thumbs = {}, {}
-        self.thumb_cancel.set()
+        self.marks = {}
+        self.grid_view.clear_images()
         self.cancel.clear()
         self._set_running(True)
         self._refresh_list()
@@ -567,87 +549,33 @@ class ScreeningFrame(ttk.Frame):
     def stop(self) -> None:
         """実行中のスクリーニングとサムネイルの作成を止める(ウィンドウを閉じるときに呼ぶ)。"""
         self.cancel.set()
-        self.thumb_cancel.set()
+        self.grid_view.cancel_generation()
 
     # ---- サムネイルの作成 ----
 
     def _ensure_thumbnails(self) -> None:
         """一覧に出している銘柄のうち、まだサムネイルがない銘柄の分を作り始める(先頭から MAX_THUMBNAILS 銘柄まで)。
 
-        作っている途中なら何もしない(作り終えたときに、もう一度ここを通る)。
+        作っている途中なら、それを止めて、まだない分をまとめて作り直す(できた分は残る)。
         """
-        if self.running or self.thumb_running:
+        if self.running:
             return
-        items = [(code, j.signal_date) for code, j in list(self.shown.items())[:MAX_THUMBNAILS]
-                 if code not in self.thumbs]
-        if not items:
+        shown = list(self.shown.items())[:MAX_THUMBNAILS]
+        missing = set(self.grid_view.missing(code for code, _ in shown))
+        if not missing:
             return
-        self.thumb_running = True
-        self.thumb_cancel.clear()
-        self.thumb_total, self.thumb_done = len(items), 0
+        items = [(code, j.signal_date) for code, j in shown if code in missing]
         self.progress.configure(maximum=len(items), value=0)
-        self.status_var.set(f"{self.summary}\nサムネイルを作成中: 0 / {len(items)} 銘柄")
-        threading.Thread(target=self._make_thumbnails, args=(items, self.thumb_style), daemon=True).start()
-        self.after(POLL_INTERVAL, self._poll_thumbnails)
 
-    def _make_thumbnails(self, items: list[tuple[str, pd.Timestamp]], style: ThumbnailStyle) -> None:
-        """サムネイルを作り、(コード, 場所) を thumb_queue に入れる(作成用のスレッドで動く)。
+        def progress(done: int, total: int) -> None:
+            self.progress.configure(value=done)
+            self.status_var.set(f"{self.summary}\nサムネイルを作成中: {done} / {total} 銘柄")
 
-        作ってあるもの(キャッシュ)はその場で返し、残りだけを複数のプロセスで作る。最後に None を入れる。
-        """
-        try:
-            missing = []
-            for code, signal_date in items:
-                path = cached_path(code, signal_date, style)
-                if path is not None and path.exists():
-                    self.thumb_queue.put((code, str(path)))
-                else:
-                    missing.append((code, signal_date))
-                if self.thumb_cancel.is_set():
-                    return
-            if missing:
-                with ProcessPoolExecutor(max_workers=min(WORKERS, len(missing))) as pool:
-                    for result in pool.map(partial(thumbnail_job, style), missing, chunksize=4):
-                        if self.thumb_cancel.is_set():
-                            pool.shutdown(wait=False, cancel_futures=True)
-                            return
-                        self.thumb_queue.put(result)
-        except Exception:  # noqa: BLE001  プロセスを起動できないなど。画像なしのまま一覧は使える
-            pass
-        finally:
-            self.thumb_queue.put(None)
+        def finished() -> None:
+            self.status_var.set(self.summary)
 
-    def _poll_thumbnails(self) -> None:
-        """作成用のスレッドから届いたサムネイルを、格子に差し替える。"""
-        finished = False
-        while True:
-            try:
-                item = self.thumb_queue.get_nowait()
-            except queue.Empty:
-                break
-            if item is None:
-                finished = True
-                break
-            code, path = item
-            if self.thumb_cancel.is_set():
-                continue  # やり直したスクリーニングの前の結果
-            self.thumbs[code] = Path(path) if path else None
-            self.thumb_done += 1
-            self.grid_view.set_image(code, self.thumbs[code])
-        if not finished:
-            if not self.thumb_cancel.is_set():
-                self.progress.configure(value=self.thumb_done)
-                self.status_var.set(f"{self.summary}\nサムネイルを作成中: {self.thumb_done} / {self.thumb_total} 銘柄")
-            self.after(POLL_INTERVAL, self._poll_thumbnails)
-            return
-        self.thumb_running = False
-        if self.running:  # 新しいスクリーニングが始まっている(進み具合の表示はそちらに任せる)
-            return
-        if self.thumb_cancel.is_set():  # 止めた後に結果が変わっていれば、その分を作り直す
-            self.thumb_cancel.clear()
-        self.progress.configure(value=self.progress.cget("maximum"))
-        self.status_var.set(self.summary)
-        self._ensure_thumbnails()
+        progress(0, len(items))
+        self.grid_view.generate(items, self.thumb_style, on_progress=progress, on_done=finished)
 
     # ---- 結果の一覧の表示 ----
 
@@ -710,7 +638,7 @@ class ScreeningFrame(ttk.Frame):
         """サムネイルの格子の 1 銘柄(銘柄名・コード、点灯したシグナルと合図の日)。"""
         signals = "、".join(s.label for s in j.signals) or "(フィルターのみ)"
         return ThumbItem(j.code, f"{self._listed_value(j.code, '銘柄名')}({j.code})",
-                         f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}", self.thumbs.get(j.code))
+                         f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}")
 
     def _mark_values(self, code: str) -> tuple[str, str, str]:
         """一覧の印の列に出す文字(ハート・いいね・読み)。"""
@@ -778,13 +706,7 @@ class ScreeningFrame(ttk.Frame):
         """
         if code not in self.shown:
             return
-        on = self.marks.setdefault(code, set())
-        if mark in on:
-            on.discard(mark)
-        else:
-            on.add(mark)
-            if mark in ("up", "down"):
-                on.discard("down" if mark == "up" else "up")
+        self.marks[code] = toggled(self.marks.get(code, set()), mark)
         values = self._mark_values(code)
         for column, value in zip(MARK_COLUMNS, values):
             self.tree.set(code, column, value)

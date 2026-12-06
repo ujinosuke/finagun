@@ -20,7 +20,8 @@ core_chartstore.py はチャートの「状態」(表示の設定と図形)の J
         <コード>_<データの最終日>_<合図の日>_<描き方のハッシュ>.png
     描き方のハッシュは、期間・色・ボリンジャーの有無・描き方の版(STYLE_VERSION)・株価 CSV の更新時刻から作る。
     データを更新したり設定を変えたりすると名前が変わるので、古い PNG は使われない。
-    新しく作ったときは、同じ銘柄の古い PNG を消す(フォルダが増え続けないように)。
+    新しく作ったときは、同じ銘柄の古い PNG(データの最終日か描き方が違うもの)を消す(フォルダが増え続けないように)。
+    合図の日だけが違うもの(スクリーニングの ▼ あり と、ウォッチリストの印なし など)は残す(互いに消し合わないように)。
     並べ替えや再表示では作り直さない(同じ名前のファイルがあればそれを返す)。
 
 matplotlib は pyplot を使わず、Agg のキャンバスに直接描く(tkinter に依存しない。ヘッドレスで動く)。
@@ -29,6 +30,7 @@ matplotlib は pyplot を使わず、Agg のキャンバスに直接描く(tkint
 使い方(他のプログラムから):
     path = make_thumbnail("7716", pd.Timestamp("2026-11-27"))
     paths = make_thumbnails([("7716", date1), ("7203", date2)], progress=lambda done, total, code: ...)
+    make_thumbnails_parallel(items, style, on_result=lambda code, path: ..., cancel=event.is_set)  # 複数のプロセスで
 
 確かめ方:
     python core_thumbnails.py 7716 7203 6758     # 作って出力先を表示する。2 回目はキャッシュを使う
@@ -36,9 +38,12 @@ matplotlib は pyplot を使わず、Agg のキャンバスに直接描く(tkint
 
 import hashlib
 import math
+import os
 import sys
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,6 +69,9 @@ PANE_HEIGHTS = (4, 1)   # 価格の段 : 出来高の段(gui_chart と同じ)
 MARK_COLOR = "#2962ff"  # 合図の日の印(▼)。上昇・下落の意味の色ではないので market_colors には従わない
 MARK_BAND = "#2962ff"   # 合図の日の足の後ろに敷く薄い帯
 GRID_COLOR = "#e6e6e6"
+# まとめて作るときに同時に動かすプロセスの数と、1 つのプロセスにまとめて渡す銘柄数
+WORKERS = max(1, min((os.cpu_count() or 2) - 1, 8))
+CHUNK_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,46 @@ def make_thumbnail(code: str, signal_date: pd.Timestamp | None, style: Thumbnail
     temporary.replace(path)
     _remove_old(code, keep=path)
     return path
+
+
+def thumbnail_job(style: ThumbnailStyle, item: tuple[str, pd.Timestamp | None]) -> tuple[str, str | None]:
+    """1 銘柄のサムネイルを作り、(コード, PNG の場所) を返す。作れなければ場所は None。
+
+    make_thumbnails_parallel が別のプロセスで動かすので、例外は外に出さない。
+    """
+    code, signal_date = item
+    try:
+        path = make_thumbnail(code, signal_date, style)
+    except Exception:  # noqa: BLE001  壊れた CSV など。その銘柄は画像なしにして次へ進む
+        path = None
+    return code, None if path is None else str(path)
+
+
+def make_thumbnails_parallel(items: Iterable[tuple[str, pd.Timestamp | None]], style: ThumbnailStyle,
+                             on_result: Callable[[str, Path | None], None],
+                             cancel: Callable[[], bool] | None = None) -> None:
+    """(銘柄コード, 合図の日) のリストのサムネイルを、複数のプロセスで作る。1 銘柄ごとに on_result(コード, 場所) を呼ぶ。
+
+    作ってあるもの(キャッシュ)はその場で返し、残りだけをプロセスに渡す(全部キャッシュならプロセスを起動しない)。
+    cancel() が True を返したら、そこで止める。画面のプログラムが、別のスレッドから呼ぶ想定。
+    """
+    missing = []
+    for code, signal_date in items:
+        if cancel is not None and cancel():
+            return
+        path = cached_path(code, signal_date, style)
+        if path is not None and path.exists():
+            on_result(code, path)
+        else:
+            missing.append((code, signal_date))
+    if not missing:
+        return
+    with ProcessPoolExecutor(max_workers=min(WORKERS, len(missing))) as pool:
+        for code, path in pool.map(partial(thumbnail_job, style), missing, chunksize=CHUNK_SIZE):
+            if cancel is not None and cancel():
+                pool.shutdown(wait=False, cancel_futures=True)
+                return
+            on_result(code, None if path is None else Path(path))
 
 
 def make_thumbnails(items: Iterable[tuple[str, pd.Timestamp | None]],
@@ -252,9 +300,16 @@ def _day(date) -> pd.Timestamp | None:
 
 
 def _remove_old(code: str, keep: Path) -> None:
-    """同じ銘柄の古い PNG を消す(データの更新や設定の変更で、使われなくなったもの)。"""
+    """同じ銘柄の古い PNG を消す(データの更新や設定の変更で、使われなくなったもの)。
+
+    ファイル名は <コード>_<最終日>_<合図の日>_<ハッシュ>.png。最終日とハッシュが keep と同じもの
+    (合図の日だけが違う、今も使うもの)は残す。
+    """
+    _, last, _, digest = keep.stem.split("_")
     for old in THUMBNAIL_DIR.glob(f"{code}_*.png"):
-        if old != keep:
+        parts = old.stem.split("_")
+        current = len(parts) == 4 and parts[1] == last and parts[3] == digest
+        if old != keep and not current:
             try:
                 old.unlink()
             except OSError:
