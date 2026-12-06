@@ -47,7 +47,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 # 相関の期間(表示名 -> リターンの日数。None は全期間)
 CORRELATION_PERIODS = {"3か月": 60, "6か月": 120, "1年": 250, "全期間": None}
 
-US_NOT_SUPPORTED = "米国株・金利の業績・バリュエーションは未対応です"
+US_NOT_SUPPORTED = "米国株・金利・FX の業績・バリュエーションは未対応です"
 
 # ベンチマークの候補(コード -> 連動する指数)。先頭が既定。米国の指数(U_GSPC など)も選べる
 BENCHMARKS = {
@@ -296,7 +296,7 @@ def _number(value) -> float | None:
 def fetch_financials(code: str) -> Financials:
     """yfinance から 1 銘柄の年次の業績を取得する。取得できなければ error を入れて返す(例外は出さない)。"""
     now = datetime.now().isoformat(timespec="seconds")
-    if market_of(code) is not JP:  # 米国株・米国指数・金利の業績は、今は取得しない(取りに行かない)
+    if market_of(code) is not JP:  # 米国株・米国指数・金利・FX の業績は、今は取得しない(取りに行かない)
         return Financials(code, [], market_of(code).currency, now, US_NOT_SUPPORTED)
     try:
         ticker = yf.Ticker(f"{code}.T")

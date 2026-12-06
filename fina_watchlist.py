@@ -66,7 +66,7 @@ from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings,
 from core_thumbnails import current_style
 from core_asset_value import asset_mtime, load_holdings
 from core_gather import csv_path_for, load_saved, resolve_code
-from core_markets import display_code, format_change, format_price, is_rate
+from core_markets import display_code, format_change, format_price, is_fx, is_rate
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
     HOLDINGS_LIST, WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
@@ -118,8 +118,8 @@ class WatchlistFrame(ttk.Frame):
 
     def __init__(self, master, data: dict):
         super().__init__(master)
-        # 東証と米国(米国株・米国指数)と金利(国債の利回り)。どれも登録でき、グループに混ぜてよい
-        self.listed = load_listed(us=True, rates=True)
+        # 東証と米国(米国株・米国指数)と金利(国債の利回り)と FX。どれも登録でき、グループに混ぜてよい
+        self.listed = load_listed(us=True, rates=True, fx=True)
         # 保有一覧(固定のグループ)の銘柄。資産管理の保有から作る(評価額の大きい順)
         self.asset_mtime = asset_mtime()
         self.holding_codes: list[str] = list(load_holdings())
@@ -538,7 +538,7 @@ class WatchlistFrame(ttk.Frame):
         items = []
         for code in codes:
             close, change = self._quote(code)
-            label = "利回り" if is_rate(code) else "終値"  # 金利は利回り(%)と変化幅(bp)
+            label = "利回り" if is_rate(code) else "レート" if is_fx(code) else "終値"  # 金利は利回り(%)と変化幅(bp)
             detail = "株価データがありません" if close == "データなし" else f"{label} {close}  {change}".rstrip()
             items.append(ThumbItem(code, f"{self._stock_name(code)}({display_code(code)})".lstrip(), detail))
         self.grid_view.set_items(items, self.marks, "このグループには銘柄がありません。")

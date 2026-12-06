@@ -20,10 +20,14 @@ ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具�
     python core_gather.py 7203 6758    # 指定した銘柄だけを取得・更新
     python core_gather.py U_AAPL ^GSPC # 米国の銘柄は U_ + ティッカー、指数は ^ 付きでも指定できる
     python core_gather.py --rates      # 日米の国債の利回り(R_US10Y・R_JP10Y など)を取得・更新
+    python core_gather.py --fx         # FX のペアの一覧(F2612.csv など)の全ペアを取得・更新
 
 金利(国債の利回り。core_markets.py の「金利」)も同じ CSV の形で保存する(Close に利回り %)。
 米国債(R_US...)は yfinance の金利指数(^TNX など)をここで取り、日本国債(R_JP...)は core_rates.py が
 財務省の国債金利情報から取る(gather に渡せば振り分ける)。
+
+FX(通貨ペア。F_USDJPY の形。core_markets.py)も同じ流れで取る。対象はペアの一覧(F2612.csv など。
+core_listup_fx.py で作る)。日付はロンドンの日付で、当日の足は日付が変わるまで保存しない。週末の足は保存しない。
 """
 
 import logging
@@ -45,7 +49,7 @@ except ImportError:
     yf_shared = None
 
 from core_markets import (
-    JP, RATE_JP, RATE_MARKETS, US, Market, code_of_csv, csv_name, csv_pattern, display_code, market_codes, market_of,
+    FX, JP, RATE_JP, RATE_MARKETS, US, Market, code_of_csv, csv_name, csv_pattern, display_code, market_codes, market_of,
     parse_code, yahoo_ticker,
 )
 from core_settings import APP_DIR, acquire_lock, data_root, release_lock
@@ -127,7 +131,8 @@ def latest_listed_stocks_csv(market: Market = JP) -> Path:
     """listed_stocks フォルダで一番新しい年月の銘柄一覧 CSV を返す(東証は T2610.csv、米国は U2612.csv など)。"""
     csv_files = sorted(LISTED_STOCKS_DIR.glob(f"{market.listed_letter}[0-9][0-9][0-9][0-9].csv"))
     if not csv_files:
-        how = "python core_listup_us.py を実行してください" if market is US else "JPX の data_j.xlsx を置いてください"
+        how = {US: "python core_listup_us.py を実行してください", FX: "python core_listup_fx.py を実行してください"}.get(
+            market, "JPX の data_j.xlsx を置いてください")
         raise FileNotFoundError(f"{market.name}の銘柄一覧の CSV がありません: {LISTED_STOCKS_DIR}({how})")
     return csv_files[-1]
 
@@ -143,11 +148,11 @@ def resolve_code(text: str) -> str:
     """入力された銘柄を銘柄キーにする(core_markets.parse_code)。
 
     "AAPL" のように U_ を付けずに入れたティッカーは、東証にその CSV がなく米国にあれば、米国の銘柄とみなす。
-    "US10Y" のように R_ を付けずに入れた金利も、その CSV があれば金利のキーにする。
+    "US10Y" のように R_ を付けずに入れた金利、"USDJPY" のように F_ を付けずに入れた FX も、その CSV があればそのキーにする。
     """
     code = parse_code(text)
     if code and not csv_path_for(code).exists():
-        for other in (parse_code(f"U_{code}"), parse_code(f"R_{code}")):
+        for other in (parse_code(f"U_{code}"), parse_code(f"R_{code}"), parse_code(f"F_{code}")):
             if csv_path_for(other).exists():
                 return other
     return code
@@ -197,13 +202,16 @@ def clean(raw: pd.DataFrame, market: Market = JP) -> pd.DataFrame:
         df.index = df.index.tz_localize(None)
     df.index = df.index.normalize()
     df.index.name = "Date"
-    # 1467.4000244140625 のような浮動小数点の誤差を丸める
-    df[PRICE_COLUMNS] = df[PRICE_COLUMNS].round(4)
+    # 1467.4000244140625 のような浮動小数点の誤差を丸める。
+    # FX は 1.0813150405883789 のような値で、表示に小数 5 桁を使うので 6 桁まで残す(core_markets.price_digits)
+    df[PRICE_COLUMNS] = df[PRICE_COLUMNS].round(6 if market.kind == "fx" else 4)
     df["Volume"] = df["Volume"].fillna(0).astype("int64")
     if market.kind == "rate":
         # 金利指数は 10 倍の表記(42.5 = 4.25%)で返ることがあるので、% にそろえる(20% を超える利回りはないとみなす)
         scaled = df["Close"] > RATE_SCALE_LIMIT
         df.loc[scaled, PRICE_COLUMNS] = (df.loc[scaled, PRICE_COLUMNS] / 10).round(4)
+    if market.kind == "fx":
+        df = df[df.index.dayofweek < 5]  # 週末(土・日)の足は作らない(FX の週は月曜の朝から土曜の朝まで)
 
     # 取引時間中や引け直後は当日の足が未確定なので除く(取引所の時刻で判定する)
     now = datetime.now(market.timezone)
@@ -473,6 +481,10 @@ def main() -> int:
     if args == ["--rates"]:
         codes = rate_codes()
         print(f"日米の国債の利回り {len(codes)} 本を取得します")
+    elif args == ["--fx"]:
+        listed_csv = latest_listed_stocks_csv(FX)
+        codes = listed_codes(listed_csv)
+        print(f"{listed_csv.name} に載っている {len(codes)} ペア(FX)を取得します")
     elif args and args != ["--us"]:
         codes = [parse_code(code) for code in args]
     elif args == ["--us"]:

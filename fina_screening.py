@@ -69,7 +69,7 @@ import pandas as pd
 
 from core_condition import CONDITIONS
 from core_gather import APP_DIR, csv_path_for, load_saved
-from core_markets import JP, US, US_INDEX_MARKET, display_code, format_price, market_of
+from core_markets import FX, JP, US, US_INDEX_MARKET, display_code, format_price, market_of
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
 from core_stocks import load_listed
 from core_strategies import (
@@ -88,7 +88,7 @@ from gui_widgets import add_to_watchlist, ask_watchlist_group
 
 # 市場の選択肢(表示名 -> (市場, 「市場・商品区分」に含む文字))。先頭が最初に選ばれる。
 # 空文字はその市場のすべて(東証は ETF や REIT も含む。core_gather.py が取得しない市場は除く。
-# 米国は指数を除く構成銘柄)
+# 米国は指数を除く構成銘柄。FX はペアの一覧 F2612.csv などの全ペア)
 MARKETS = {
     "プライム": (JP, "プライム"),
     "スタンダード": (JP, "スタンダード"),
@@ -97,6 +97,7 @@ MARKETS = {
     "米国すべて": (US, ""),
     "米国 S&P 500": (US, "S&P 500"),
     "米国 Nasdaq-100": (US, "Nasdaq-100"),
+    "FX": (FX, ""),
 }
 MARKET_ALIASES = {"すべて": "東証すべて"}  # 前の版の名前(--market で使える)
 
@@ -236,7 +237,7 @@ class ScreeningFrame(ttk.Frame):
 
     def __init__(self, master):
         super().__init__(master)
-        self.listed = load_listed(us=True)  # 東証と米国(どちらを対象にするかは市場の欄で選ぶ)
+        self.listed = load_listed(us=True, fx=True)  # 東証と米国と FX(どれを対象にするかは市場の欄で選ぶ)
         # 定義で書かれたストラテジーだけ、買い条件をプリセットにできる(コードで書いたストラテジーは除く)
         self.strategies = {name: s for name, s in all_strategies().items() if isinstance(s, RuleStrategy)}
         self.user_presets, problems = load_user_presets()
@@ -505,8 +506,9 @@ class ScreeningFrame(ttk.Frame):
             return
         codes = market_codes(self.listed, self.market_var.get())
         if not codes:
-            how = ("米国の銘柄一覧は python core_listup_us.py で作り、python core_gather.py --us で株価を取得します。"
-                   if MARKETS[self.market_var.get()][0] is US else "")
+            how = {US: "米国の銘柄一覧は python core_listup_us.py で作り、python core_gather.py --us で株価を取得します。",
+                   FX: "FX のペアの一覧は python core_listup_fx.py で作り、python core_gather.py --fx で取得します。",
+                   }.get(MARKETS[self.market_var.get()][0], "")
             messagebox.showinfo("fina_screening", f"この市場の銘柄が、銘柄一覧にありません。{how}", parent=self)
             return
         self.results, self.total, self.scanned = [], len(codes), condition_set
@@ -633,7 +635,7 @@ class ScreeningFrame(ttk.Frame):
                 self._listed_value(j.code, "銘柄名"),
                 "、".join(s.label for s in j.signals) or "(フィルターのみ)",
                 f"{j.signal_date:%Y-%m-%d}",
-                format_price(j.code, j.close),  # 東証は円、米国はドル($)
+                format_price(j.code, j.close),  # 東証は円、米国はドル($)、FX はレート(3・5 桁)
                 "" if math.isnan(j.change) else f"{j.change:+.2f}%",
                 self._listed_value(j.code, "33業種区分"),
             ))

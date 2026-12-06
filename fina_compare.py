@@ -353,7 +353,7 @@ def fetch_quote(code: str) -> Quote:
 
     米国株・米国指数は、バリュエーション・財務を今は取得しない(「—」)。株価だけ保存済みの日足の終値から出す。
     """
-    if market_of(code) is not JP:  # 米国株・米国指数・金利
+    if market_of(code) is not JP:  # 米国株・米国指数・金利・FX
         try:
             daily = load_saved(csv_path_for(code))
         except (OSError, ValueError):
@@ -554,7 +554,7 @@ class CompareApp(ttk.Frame):
         self.settings = settings  # compare.json の内容(ttk の state() と名前が重ならないよう settings にする)
         self.groups = shared_groups(groups)  # ふつうのグループ(watchlist.json。ウォッチリストと共有)
         self.groups_mtime = watchlist_mtime()
-        self.listed = load_listed(us=True, rates=True)  # 東証と米国(米国株・米国指数)と金利
+        self.listed = load_listed(us=True, rates=True, fx=True)  # 東証と米国(米国株・米国指数)と金利と FX
         self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有資産(資産管理の保有から)
         self.holding_codes: list[str] = list(self.holdings)
         self.asset_mtime = asset_mtime()

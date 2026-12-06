@@ -9,6 +9,7 @@ core_chartstore.py はチャートの「状態」(表示の設定と図形)の J
         価格の段   日足ローソク足 + SMA 5/25/75/200(常に表示)。チャートの既定でボリンジャーバンドが
                    オンなら重ねる。凡例は付けない(小さい絵では形を隠すので)
         出来高の段 出来高 + 20 本移動平均(価格:出来高 = 4:1 の高さ。詳細チャートと同じ比率)
+                   FX は出来高がないので、この段を出さない(価格の段だけ。core_markets.has_volume)
     期間は直近 PERIOD_BARS 本(全銘柄で同じ)。縦軸は銘柄ごとに自動(形だけを見るので、絶対価格は比べない)
     縦横比は詳細チャートと同じ(11 : 6.5)。幅は WIDTH_PX(表示側で縮小する前提)
     シグナル発生日(合図の日)の足の上に ▼ の印を付ける。期間の外なら付けない
@@ -56,7 +57,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from core_gather import csv_path_for, load_last_row, load_saved
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
-from core_markets import is_rate
+from core_markets import has_volume, is_rate
 from core_settings import APP_DIR, Settings, current_settings, market_colors
 
 THUMBNAIL_DIR = APP_DIR / "cache" / "thumbnails"
@@ -139,7 +140,7 @@ def make_thumbnail(code: str, signal_date: pd.Timestamp | None, style: Thumbnail
     if is_rate(code):  # 金利は折れ線(出来高の段・合図の印なし)。描き分けは core_markets のカテゴリで決める
         render_rate(daily.dropna(), style, temporary)
     else:
-        render(daily.dropna(), _day(signal_date), style, temporary)
+        render(daily.dropna(), _day(signal_date), style, temporary, with_volume=has_volume(code))
     temporary.replace(path)
     _remove_old(code, keep=path)
     return path
@@ -211,8 +212,9 @@ def make_thumbnails(items: Iterable[tuple[str, pd.Timestamp | None]],
     return paths
 
 
-def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: ThumbnailStyle, path: Path) -> None:
-    """日足の直近 style.period 本を描いて、PNG に保存する。"""
+def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: ThumbnailStyle, path: Path,
+           with_volume: bool = True) -> None:
+    """日足の直近 style.period 本を描いて、PNG に保存する。with_volume が False なら出来高の段を出さない(FX)。"""
     # 移動平均は期間より前の足も使って計算し、描くのは直近の分だけにする(左端で線が切れないように)
     sma = SMAEssential4().compute(daily)
     bands = BollingerBands().compute(daily) if style.bollinger else None
@@ -227,16 +229,24 @@ def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: Thumbna
     fig = Figure(figsize=(width_in, width_in * ASPECT), dpi=DPI)
     FigureCanvasAgg(fig)
     try:
-        grid = fig.add_gridspec(2, 1, height_ratios=PANE_HEIGHTS, hspace=0.04)
-        ax = fig.add_subplot(grid[0])
-        ax_vol = fig.add_subplot(grid[1], sharex=ax)
+        if with_volume:
+            grid = fig.add_gridspec(2, 1, height_ratios=PANE_HEIGHTS, hspace=0.04)
+            ax = fig.add_subplot(grid[0])
+            ax_vol = fig.add_subplot(grid[1], sharex=ax)
+            panes = (ax, ax_vol)
+        else:
+            ax = fig.add_subplot(1, 1, 1)
+            ax_vol = None
+            panes = (ax,)
+        bottom = panes[-1]  # 日付を出す段
         fig.subplots_adjust(left=0.06, right=0.89, top=0.97, bottom=0.08)
-        for a in (ax, ax_vol):
+        for a in panes:
             a.yaxis.tick_right()
             a.grid(True, color=GRID_COLOR, linewidth=0.5)
             a.set_axisbelow(True)
             a.tick_params(labelsize=7, length=2, pad=2)
-        ax.tick_params(labelbottom=False)
+        if ax_vol is not None:
+            ax.tick_params(labelbottom=False)
 
         # ローソク足
         w = BODY_HALF_WIDTH
@@ -269,27 +279,28 @@ def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: Thumbna
         ax.set_ylim(low - pad, high + pad * 2.5)  # 上は ▼ の印の分だけ広めに空ける
 
         # 出来高
-        volumes = [((i - w, 0), (i - w, v), (i + w, v), (i + w, 0)) for i, v in enumerate(bars["Volume"])]
-        ax_vol.add_collection(PolyCollection(volumes, facecolors=colors, edgecolors=colors, linewidths=0.5))
-        for column, s in VolumeMA.lines.items():
-            ax_vol.plot(x, volume_ma[column].iloc[rows], color=s.color, linewidth=s.width * 0.8, zorder=1.5)
-        ax_vol.set_ylim(0, max(bars["Volume"].max(), 1) * 1.1)
-        ax_vol.yaxis.set_major_locator(MaxNLocator(nbins=2))
-        ax_vol.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
-        if bars["Volume"].max() <= 0:  # 出来高のない指数(^VIX など)は、目盛りを出さない
-            ax_vol.set_yticks([])
+        if ax_vol is not None:
+            volumes = [((i - w, 0), (i - w, v), (i + w, v), (i + w, 0)) for i, v in enumerate(bars["Volume"])]
+            ax_vol.add_collection(PolyCollection(volumes, facecolors=colors, edgecolors=colors, linewidths=0.5))
+            for column, s in VolumeMA.lines.items():
+                ax_vol.plot(x, volume_ma[column].iloc[rows], color=s.color, linewidth=s.width * 0.8, zorder=1.5)
+            ax_vol.set_ylim(0, max(bars["Volume"].max(), 1) * 1.1)
+            ax_vol.yaxis.set_major_locator(MaxNLocator(nbins=2))
+            ax_vol.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
+            if bars["Volume"].max() <= 0:  # 出来高のない指数(^VIX など)は、目盛りを出さない
+                ax_vol.set_yticks([])
         ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
 
         # 横軸は足の番号(休日の隙間を作らない)。日付は下の段にだけ出す
         dates = bars.index
-        ax_vol.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
-        ax_vol.xaxis.set_major_formatter(FuncFormatter(
+        bottom.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        bottom.xaxis.set_major_formatter(FuncFormatter(
             lambda v, _: f"{dates[round(v)]:%Y/%m/%d}" if 0 <= round(v) < n else ""))
 
         # 合図の日の印(足の上に ▼。後ろに薄い帯を敷いて、出来高の段でも位置が分かるようにする)
         if signal_date is not None and signal_date in dates:
             i = dates.get_loc(signal_date)
-            for a in (ax, ax_vol):
+            for a in panes:
                 a.axvspan(i - 0.5, i + 0.5, color=MARK_BAND, alpha=0.12, linewidth=0, zorder=0.5)
             ax.plot([i], [bars["High"].iloc[i] + pad * 0.9], marker="v", markersize=8, color=MARK_COLOR,
                     markeredgecolor="white", markeredgewidth=0.6, linestyle="none", zorder=3)

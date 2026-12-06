@@ -9,13 +9,15 @@ stock_database の銘柄別 CSV(日足)と、listed_stocks の銘柄一覧を読
 提供するツール:
     get_stock_price   銘柄の最新の終値・前日比・出来高
     get_price_history 直近 N 営業日の日足(古い順)
-    search_stock      銘柄名・コードの一部で銘柄を探す(東証・米国・金利)
-    get_data_status   データ全体の最終日と収録銘柄数(東証・米国・金利)
+    search_stock      銘柄名・コードの一部で銘柄を探す(東証・米国・金利・FX)
+    get_data_status   データ全体の最終日と収録銘柄数(東証・米国・金利・FX)
 
 東証の銘柄は "7716"、米国株・米国指数は "U_AAPL"・"U_GSPC" の形(core_markets.py の銘柄キー)。
 米国は "AAPL"・"^GSPC"・"BRK.B" の形でも受け付ける(同じ形の東証のコードに株価データがあれば東証を優先)。
 金利(国債の利回り)は "R_US10Y"・"R_JP10Y" の形。"US10Y"・"JP10Y" の形でも受け付ける。
 値は % 単位の利回りで、前日比は変化幅(bp = 0.01%)で返す(変化率は意味がないので返さない)。出来高はない。
+FX(通貨ペア)は "F_USDJPY" の形。"USDJPY"・"USD/JPY"・"USDJPY=X" の形でも受け付ける。戻り値の形は株価と同じ
+(currency は決済通貨。USD/JPY なら JPY)。出来高はない(null)。
 
 注意: stdio では標準出力が MCP のやり取り専用になる。ログや確認用の出力は必ず標準エラーに出す
 (print を書かない。読み込む部品が print しても混ざらないよう、ツールの中では標準出力を標準エラーへ回す)。
@@ -34,7 +36,10 @@ import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
 from core_gather import STOCK_DATABASE_DIR, csv_path_for, data_status, latest_listed_stocks_csv, load_saved
-from core_markets import JP, RATE_JP, RATE_PREFIX, RATE_US, RATES, US, display_code, is_index, is_rate, market_of, parse_code
+from core_markets import (
+    FX, JP, RATE_JP, RATE_PREFIX, RATE_US, RATES, US, display_code, fx_name, fx_pair, has_volume, is_fx, is_index,
+    is_rate, market_of, parse_code,
+)
 from core_settings import __version__
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
 
@@ -43,6 +48,7 @@ HISTORY_MAX = 120      # get_price_history の上限の営業日数
 SEARCH_MAX = 20        # search_stock で返す銘柄の最大の数
 CODE_PATTERN = re.compile(r"[0-9A-Z]{4,5}")  # 銘柄コード(7716、130A など)
 US_CODE_PATTERN = re.compile(r"U_[A-Z][A-Z0-9\-]{0,9}")  # 米国の銘柄キー(U_AAPL、U_BRK-B、U_GSPC など)
+FX_CODE_PATTERN = re.compile(r"F_[A-Z]{6}")  # FX の通貨ペアのキー(F_USDJPY など)
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("torecan.mcp")
@@ -57,6 +63,8 @@ server = MCPServer(
         "日米の国債の利回り(金利)も読めます(米国 R_US3M・R_US5Y・R_US10Y・R_US30Y、日本 R_JP2Y・R_JP5Y・R_JP10Y・"
         "R_JP20Y・R_JP30Y。US10Y の形でも可)。金利の値は % 単位の利回り(unit が \"%\")で、前日比は change_bp(bp)です。"
         "日本国債の利回りは財務省の公表が 1 営業日ほど遅れます。"
+        "FX(主要通貨などの通貨ペア。F_USDJPY の形。USDJPY・USD/JPY でも可)も読めます。値はレートで、currency は決済通貨"
+        "(USD/JPY なら JPY)、出来高は null です。日付はロンドンの日付です。"
         "銘柄が分からないときは search_stock で探してください。価格の通貨は結果の currency(JPY・USD。指数・金利は null)です。"
         "数字にはいつの値かを表す日付が付いています。最新のデータの日付は get_data_status で確かめられます(市場ごと)。"
     ),
@@ -91,8 +99,16 @@ def normalize_code(code: str) -> str:
     U_ のない "AAPL"・"BRK.B" は、同じ形の東証のコードに株価データがなく、米国にあれば米国の銘柄とみなす
     (画面の銘柄の入力と同じ。core_gather.resolve_code)。
     金利は "R_US10Y" の形と、R_ のない "US10Y" の形を受け付ける(キーは core_markets.RATES)。
+    FX は "F_USDJPY"・"USD/JPY"・"USDJPY=X" の形と、F_ のない "USDJPY" の形(株価データがあれば)を受け付ける。
     """
     text = unicodedata.normalize("NFKC", str(code)).strip().upper()
+    fx = parse_code(text if text.startswith("F_") or "/" in text or text.endswith("=X") else f"F_{text}")
+    if text.startswith("F_") or "/" in text or text.endswith("=X"):
+        if not FX_CODE_PATTERN.fullmatch(fx):
+            raise ToolFailure(f"FX の通貨ペアの形が正しくありません: {code!r}(例: F_USDJPY、USDJPY、USD/JPY)")
+        return fx
+    if FX_CODE_PATTERN.fullmatch(fx) and csv_path_for(fx).exists():
+        return fx
     rate = text if text.startswith(RATE_PREFIX) else RATE_PREFIX + text
     if rate in RATES:
         return rate
@@ -114,11 +130,13 @@ def normalize_code(code: str) -> str:
         return us
     if is_jp_form:
         return jp  # 株価データがないことは load_daily で伝える
-    raise ToolFailure(f"銘柄コードの形が正しくありません: {code!r}(例: 7716、130A、U_AAPL、^GSPC、R_US10Y)")
+    raise ToolFailure(f"銘柄コードの形が正しくありません: {code!r}(例: 7716、130A、U_AAPL、^GSPC、R_US10Y、USDJPY)")
 
 
 def currency_of(code: str) -> str | None:
-    """価格の通貨("JPY"・"USD")。指数はポイント、金利は % なので None。"""
+    """価格の通貨("JPY"・"USD")。指数はポイント、金利は % なので None。FX は決済通貨(USD/JPY なら "JPY")。"""
+    if is_fx(code):
+        return fx_pair(code)[1]
     return None if is_index(code) or is_rate(code) else market_of(code).currency
 
 
@@ -128,8 +146,8 @@ def unit_of(code: str) -> str | None:
 
 
 def volume(code: str, value) -> int | None:
-    """出来高。金利には出来高がないので None。"""
-    return None if is_rate(code) else int(value)
+    """出来高。金利と FX には出来高がないので None。"""
+    return int(value) if has_volume(code) else None
 
 
 @functools.lru_cache(maxsize=1)
@@ -149,6 +167,8 @@ def stock_name(code: str) -> str | None:
     """銘柄名。銘柄一覧がない、または載っていなければ None。"""
     if is_rate(code):
         return RATES.get(code)
+    if is_fx(code):
+        return fx_name(code)
     try:
         if market_of(code) is US:
             return _us_names(latest_listed_stocks_csv(US)).get(code)
@@ -169,8 +189,11 @@ def load_daily(code: str):
 
 
 def price(value: float) -> float:
-    """株価を JSON 用の数値にする(CSV の値のまま。分割調整で小数になることがある)。"""
-    return round(float(value), 4)
+    """株価を JSON 用の数値にする(CSV の値のまま。分割調整で小数になることがある)。
+
+    FX(EUR/USD 1.081315 など)は小数 6 桁まで保存しているので、6 桁で丸める(株価は保存が 4 桁までなので変わらない)。
+    """
+    return round(float(value), 6)
 
 
 # ---- ツール ----
@@ -184,7 +207,8 @@ def get_stock_price(code: str) -> dict:
     change_percent と volume は null。
 
     Args:
-        code: 銘柄コード(例: "7716"、"130A"。米国は "U_AAPL"・"AAPL"、指数は "^GSPC"、金利は "R_US10Y"・"US10Y")
+        code: 銘柄コード(例: "7716"、"130A"。米国は "U_AAPL"・"AAPL"、指数は "^GSPC"、金利は "R_US10Y"・"US10Y"、
+            FX は "F_USDJPY"・"USDJPY"・"USD/JPY")
     """
     code = normalize_code(code)
     daily = load_daily(code)
@@ -217,9 +241,11 @@ def get_stock_price(code: str) -> dict:
 
 @server.tool(description=(
     "直近 days 営業日の日足(日付・始値・高値・安値・終値・出来高)を、古い順(最後が最新営業日)に返す。"
-    f"code は銘柄コード(例: \"7716\"。米国は \"U_AAPL\"・\"AAPL\"、指数は \"^GSPC\"、金利は \"R_US10Y\")。"
+    f"code は銘柄コード(例: \"7716\"。米国は \"U_AAPL\"・\"AAPL\"、指数は \"^GSPC\"、金利は \"R_US10Y\"、"
+    "FX は \"F_USDJPY\"・\"USDJPY\")。"
     f"days は営業日数(既定 {HISTORY_DEFAULT}、上限 {HISTORY_MAX})。価格の通貨は currency(指数・金利は null)。"
     "金利は利回り(%。unit が \"%\")で、出来高は null。日本国債は 1 日 1 値(財務省)なので始値・高値・安値・終値は同じ値。"
+    "FX の出来高も null。"
 ))
 @tool_guard
 def get_price_history(code: str, days: int = HISTORY_DEFAULT) -> dict:
@@ -257,24 +283,26 @@ def get_price_history(code: str, days: int = HISTORY_DEFAULT) -> dict:
 
 
 @functools.lru_cache(maxsize=1)
-def _index(listed_csv: Path, us_listed_csv: Path | None):
-    """検索用の銘柄一覧(東証・米国・金利。銘柄一覧の CSV ごとに 1 回だけ作る)。"""
-    return stock_index(load_listed(us=True, rates=True))
+def _index(listed_csv: Path, us_listed_csv: Path | None, fx_listed_csv: Path | None):
+    """検索用の銘柄一覧(東証・米国・金利・FX。銘柄一覧の CSV ごとに 1 回だけ作る)。"""
+    return stock_index(load_listed(us=True, rates=True, fx=True))
 
 
-def _us_listed_csv() -> Path | None:
+def _listed_csv(market) -> Path | None:
     try:
-        return latest_listed_stocks_csv(US)
+        return latest_listed_stocks_csv(market)
     except FileNotFoundError:
         return None
 
 
 @server.tool(description=(
     f"銘柄名またはコードの一部(query)で銘柄を探し、コードと銘柄名を返す(最大 {SEARCH_MAX} 件)。"
-    "東証の銘柄と、米国株(S&P 500・Nasdaq-100)・米国の主な指数・日米の国債の利回り(金利)を探す。"
+    "東証の銘柄と、米国株(S&P 500・Nasdaq-100)・米国の主な指数・日米の国債の利回り(金利)・FX の通貨ペアを探す。"
     "米国は英語の社名かティッカーで探す。金利は \"国債\"・\"10年\"・\"US10Y\" などで探せる。"
+    "FX は \"USDJPY\"・\"USD/JPY\"・\"ドル円\"・\"ユーロドル\" などで探せる。"
     "全角・半角、大文字・小文字、ひらがな・カタカナは区別しない。空白で区切ると、すべての語を含む銘柄を探す。"
-    "返す code を他のツールにそのまま渡す(米国は U_AAPL、金利は R_US10Y の形)。ticker は一般的な表記(AAPL・^GSPC・US10Y)。"
+    "返す code を他のツールにそのまま渡す(米国は U_AAPL、金利は R_US10Y、FX は F_USDJPY の形)。"
+    "ticker は一般的な表記(AAPL・^GSPC・US10Y・USD/JPY)。"
     "例: \"ナカニシ\"、\"7716\"、\"apple\"、\"AAPL\"。"
 ))
 @tool_guard
@@ -286,12 +314,12 @@ def search_stock(query: str) -> dict:
         listed_csv = latest_listed_stocks_csv()
     except FileNotFoundError as e:
         raise ToolFailure(str(e)) from None
-    us_listed_csv = _us_listed_csv()
-    found = search_stocks(_index(listed_csv, us_listed_csv), str(query), limit=SEARCH_MAX)
+    us_listed_csv, fx_listed_csv = _listed_csv(US), _listed_csv(FX)
+    found = search_stocks(_index(listed_csv, us_listed_csv, fx_listed_csv), str(query), limit=SEARCH_MAX)
     return {
         "query": query,
-        # 使った銘柄一覧(例 "T2611" = 東証の 2026 年 11 月末版、"U2612" = 米国の 2026 年 12 月に作った版)
-        "listed": [p.stem for p in (listed_csv, us_listed_csv) if p is not None],
+        # 使った銘柄一覧(例 "T2611" = 東証の 2026 年 11 月末版、"U2612" = 米国の 2026 年 12 月に作った版、"F2612" = FX)
+        "listed": [p.stem for p in (listed_csv, us_listed_csv, fx_listed_csv) if p is not None],
         "count": len(found),
         "stocks": [{"code": s.code, "ticker": display_code(s.code), "name": s.name, "market": s.market,
                     "currency": currency_of(s.code)} for s in found],
@@ -301,21 +329,24 @@ def search_stock(query: str) -> dict:
 @server.tool()
 @tool_guard
 def get_data_status() -> dict:
-    """株価データの最終日と収録銘柄数を、市場ごと(東証・米国・金利)に返す(数字の鮮度を判断するため)。数秒かかる。
+    """株価データの最終日と収録銘柄数を、市場ごと(東証・米国・金利・FX)に返す(数字の鮮度を判断するため)。数秒かかる。
 
     上の段の値は東証(前からの形)。米国株・米国指数は "us" の中(米国のデータも一覧もなければ null)。
     金利は "rates" の "us"(米国債)・"jp"(日本国債)の中(データがなければ null。stocks は本数、listed は null)。
+    FX は "fx" の中(データも一覧もなければ null。stocks はペア数、日付はロンドンの日付)。
     最終日は市場ごとに違う(米国は東部時間の日付。日本国債は財務省の公表が 1 営業日ほど遅れる分を見込む)。
     """
     status = data_status(market=JP)
     us = data_status(market=US)
     rates = {key: data_status(market=market) for key, market in (("us", RATE_US), ("jp", RATE_JP))}
-    if status.files == 0 and us.files == 0 and all(r.files == 0 for r in rates.values()):
+    fx = data_status(market=FX)
+    if status.files == 0 and us.files == 0 and fx.files == 0 and all(r.files == 0 for r in rates.values()):
         raise ToolFailure(f"株価データがありません: {STOCK_DATABASE_DIR}")
     return {
         **_status_dict(status),
         "us": _status_dict(us) if us.files or us.listed_name else None,
         "rates": {key: _status_dict(r) if r.files else None for key, r in rates.items()},
+        "fx": _status_dict(fx) if fx.files or fx.listed_name else None,
         "server_version": __version__,
     }
 

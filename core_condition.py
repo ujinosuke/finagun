@@ -91,6 +91,13 @@ class Condition(ABC):
         return []
 
 
+def _price(value: float) -> str:
+    """説明文の中の価格。100 以上は小数 1 桁(株価)、それより小さい値は桁を増やす(FX の 1.08132 などが 1.1 にならないように)。"""
+    if abs(value) >= 100:
+        return f"{value:,.1f}"
+    return f"{value:.2f}" if abs(value) >= 10 else f"{value:.4f}"
+
+
 def pivots(series: pd.Series, left: int, right: int, find_high: bool) -> list[int]:
     """山(find_high=True)または谷の位置(行番号)を返す。
 
@@ -181,7 +188,7 @@ class RSIDivergence(Condition):
             result.iloc[confirmed, result.columns.get_loc(d.state)] = True
             result.iloc[confirmed, result.columns.get_loc("note")] = (
                 f"{kind} {dates[d.prev]:%Y-%m-%d} → {dates[d.now]:%Y-%m-%d}"
-                f"(株価 {price.iloc[d.prev]:,.1f} → {price.iloc[d.now]:,.1f}、"
+                f"(株価 {_price(price.iloc[d.prev])} → {_price(price.iloc[d.now])}、"
                 f"RSI {rsi.iloc[d.prev]:.1f} → {rsi.iloc[d.now]:.1f})"
             )
         return result
@@ -248,8 +255,8 @@ class SMACross(Condition):
         for mask, word in ((golden, "上抜け"), (dead, "下抜け")):
             rows = np.flatnonzero(mask.to_numpy())
             result.iloc[rows, result.columns.get_loc("note")] = [
-                f"SMA{fast_n} {fast.iloc[i]:,.1f} が SMA{slow_n} {slow.iloc[i]:,.1f} を{word}"
-                f"(前の足 {fast.iloc[i - 1]:,.1f} / {slow.iloc[i - 1]:,.1f})"
+                f"SMA{fast_n} {_price(fast.iloc[i])} が SMA{slow_n} {_price(slow.iloc[i])} を{word}"
+                f"(前の足 {_price(fast.iloc[i - 1])} / {_price(slow.iloc[i - 1])})"
                 for i in rows
             ]
         return result
@@ -291,7 +298,7 @@ class SMAPerfectOrder(Condition):
         for mask, sign in ((up, " > "), (down, " < ")):
             rows = np.flatnonzero(mask.to_numpy())
             result.iloc[rows, result.columns.get_loc("note")] = [
-                sign.join(f"SMA{p} {line.iloc[i]:,.1f}" for p, line in zip(periods, lines)) for i in rows
+                sign.join(f"SMA{p} {_price(line.iloc[i])}" for p, line in zip(periods, lines)) for i in rows
             ]
         return result
 
@@ -321,7 +328,7 @@ class PriceVsSMA(Condition):
         for mask in (above, below):
             rows = np.flatnonzero(mask.to_numpy())
             result.iloc[rows, result.columns.get_loc("note")] = [
-                f"終値 {close.iloc[i]:,.1f}(SMA{period} {line.iloc[i]:,.1f} から "
+                f"終値 {_price(close.iloc[i])}(SMA{period} {_price(line.iloc[i])} から "
                 f"{(close.iloc[i] / line.iloc[i] - 1) * 100:+.1f}%)"
                 for i in rows
             ]

@@ -69,7 +69,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from gui_theme import ACCENT, apply_theme
 from core_gather import csv_path_for, load_saved, resolve_code
-from core_markets import display_code, format_change, is_rate
+from core_markets import display_code, format_change, has_volume, is_fx, is_rate, price_digits
 from core_chartstore import chart_mtime, delete_chart, load_chart, save_chart
 from core_settings import app_title, load_settings, market_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
@@ -296,7 +296,7 @@ class ChartFrame(ttk.Frame):
         # 銘柄コードまたは銘柄名の一部で探す。銘柄一覧にないコード(上場廃止など)も、そのまま入力して表示できる
         if self.searchable:
             try:
-                index = stock_index(load_listed(us=True, rates=True))  # 米国株・米国指数・金利も探せる
+                index = stock_index(load_listed(us=True, rates=True, fx=True))  # 米国株・米国指数・金利・FX も探せる
             except FileNotFoundError:  # 銘柄一覧がなくても、コードの入力で表示できるようにする
                 index = []
             self.search = StockSearchBox(
@@ -415,7 +415,8 @@ class ChartFrame(ttk.Frame):
         panes = ["price"]
         # 金利は利回りの折れ線だけを出す(出来高がなく、テクニカル指標も今は使わない。下段は出さない)
         if not self.rate_mode:
-            if self.volume_var.get():
+            # FX には出来高がないので、出来高の段は出さない(core_markets.has_volume)
+            if self.volume_var.get() and (self.code is None or has_volume(self.code)):
                 panes.append("volume")
             if self.oscillator_on_var.get():
                 panes.append("oscillator")
@@ -972,15 +973,23 @@ class ChartFrame(ttk.Frame):
         if self.rate_mode:  # 金利は利回り(%)と、前の足からの変化幅(bp)
             change = format_change(self.code, bar["Close"], self.bars["Close"].iloc[i - 1]) if i else ""
             text = f"{self.bars.index[i]:%Y-%m-%d}   利回り {bar['Close']:.3f}%   {change}".rstrip()
+        elif is_fx(self.code):  # FX はレートの桁(円絡み 3 桁、それ以外 5 桁)で、出来高は出さない
+            d = price_digits(self.code)
+            change = format_change(self.code, bar["Close"], self.bars["Close"].iloc[i - 1]) if i else ""
+            text = (
+                f"{self.bars.index[i]:%Y-%m-%d}   始 {bar['Open']:,.{d}f}   高 {bar['High']:,.{d}f}   "
+                f"安 {bar['Low']:,.{d}f}   終 {bar['Close']:,.{d}f}   {change}"
+            ).rstrip()
         else:
             text = (
                 f"{self.bars.index[i]:%Y-%m-%d}   始 {bar['Open']:,.1f}   高 {bar['High']:,.1f}   "
                 f"安 {bar['Low']:,.1f}   終 {bar['Close']:,.1f}   出来高 {int(bar['Volume']):,}"
             )
+        digits = price_digits(self.code) if is_fx(self.code) else 1  # インジケーターの値の桁
         if self.indicator_values is not None:
             for column, value in self.indicator_values.iloc[i].items():
                 if not pd.isna(value):
-                    text += f"   {column} {value:,.1f}"
+                    text += f"   {column} {value:,.{digits}f}"
         if self.volume_values is not None:
             row = self.volume_values.iloc[i]
             if not pd.isna(row["VOL_MA20"]):
@@ -990,7 +999,10 @@ class ChartFrame(ttk.Frame):
         if self.oscillator_values is not None:
             for column, value in self.oscillator_values.iloc[i].items():
                 if not pd.isna(value):
-                    text += f"   {column} {value:,.2f}" if abs(value) < 100 else f"   {column} {value:,.1f}"
+                    if is_fx(self.code) and abs(value) < 1:  # FX の ATR など、値が小さいものはレートの桁で出す
+                        text += f"   {column} {value:.{digits}f}"
+                    else:
+                        text += f"   {column} {value:,.2f}" if abs(value) < 100 else f"   {column} {value:,.1f}"
         if self.condition_values is not None:
             row = self.condition_values.iloc[i]
             condition = CONDITIONS[self.condition_var.get()]
@@ -998,7 +1010,7 @@ class ChartFrame(ttk.Frame):
                 if row[state]:
                     text += f"   【{condition.name}: {style.label}】 {row.get('note', '')}"
         if event.inaxes is self.ax:
-            text += f"      カーソル {event.ydata:.3f}%" if self.rate_mode else f"      カーソル {event.ydata:,.1f}"
+            text += f"      カーソル {event.ydata:.3f}%" if self.rate_mode else f"      カーソル {event.ydata:,.{digits}f}"
         self.info_var.set(text)
 
     # ---- 座標の変換 ----

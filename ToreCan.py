@@ -48,7 +48,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import core_gather
 import core_listup_stocks
-from core_markets import RATE_MARKETS, US, display_code
+from core_markets import FX, RATE_MARKETS, US, display_code
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
@@ -303,16 +303,18 @@ class DataCard:
                 self.queue.put(("listed", core_listup_stocks.update_listed()))
                 us = core_gather.data_status(market=US)
                 rates = [core_gather.data_status(market=m) for m in RATE_MARKETS]  # 米国債・日本国債の利回り
-                # 米国の株価も銘柄一覧もなければ、米国の行は出さない
+                fx = core_gather.data_status(market=FX)
+                # 米国・FX の株価も一覧もなければ、その行は出さない
                 self.queue.put(("status", core_gather.data_status(), us if us.files or us.listed_name else None,
-                                rates))
+                                rates, fx if fx.files or fx.listed_name else None))
             except Exception as e:  # noqa: BLE001  調べられなくても、画面は動かし続ける
                 self.queue.put(("status_error", f"{type(e).__name__}: {e}"))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _show_status(self, status: core_gather.DataStatus, us: core_gather.DataStatus | None = None,
-                     rates: list[core_gather.DataStatus] | None = None) -> None:
+                     rates: list[core_gather.DataStatus] | None = None,
+                     fx: core_gather.DataStatus | None = None) -> None:
         self.status = status
         if status.files == 0:
             self.latest_var.set("株価データがありません")
@@ -339,6 +341,12 @@ class DataCard:
                 fresh = all(s.up_to_date for s in rates)
                 notes.append(f"金利  最終日 {' / '.join(parts)}  {'✓ 最新' if fresh else '更新が必要'}")
                 if not fresh:
+                    self.latest_label.configure(foreground=WARNING)
+            if fx is not None:  # FX(最終日はロンドンの日付。当日の足は日付が変わるまで未確定)
+                fx_state = "✓ 最新" if fx.up_to_date else f"更新が必要({fx.expected} まで)"
+                notes.append(f"FX  最終日 {fx.latest or 'なし'}  {fx_state}  収録 {fx.files:,} ペア"
+                             + (f"(データのないペア {fx.listed_missing:,})" if fx.listed_missing else ""))
+                if not fx.up_to_date:
                     self.latest_label.configure(foreground=WARNING)
             self.count_var.set("\n".join(notes))
         self.home.listed_card.show(status.listed_name)
@@ -367,6 +375,14 @@ class DataCard:
         rates = core_gather.rate_codes()  # 日米の国債の利回りも一緒に更新する
         codes += rates
         target += f"、日米の国債の利回り {len(rates)} 本"
+        try:  # FX のペアの一覧があれば、FX も一緒に更新する
+            fx_csv = core_gather.latest_listed_stocks_csv(FX)
+        except FileNotFoundError:
+            fx_csv = None
+        if fx_csv is not None:
+            fx_codes = core_gather.listed_codes(fx_csv)
+            codes += fx_codes
+            target += f"、FX {fx_csv.name} の {len(fx_codes):,} ペア"
         if not messagebox.askyesno(
             APP_NAME, f"{target}の株価を取得・更新します。\n"
                       "数分かかります(初回は数十分)。始めますか?", parent=self.card,
@@ -416,7 +432,7 @@ class DataCard:
                 self.home.listed_card.set_convert_results(message[1])
             elif kind == "status":
                 self.checking = False
-                self._show_status(message[1], message[2], message[3])
+                self._show_status(*message[1:])
             elif kind == "status_error":
                 self.checking = False
                 self.latest_var.set(f"株価データを調べられません: {message[1]}")
