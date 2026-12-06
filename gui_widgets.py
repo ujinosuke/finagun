@@ -22,6 +22,7 @@ import tkinter as tk
 from collections.abc import Callable
 from tkinter import messagebox, ttk
 
+from core_markets import display_code
 from core_stocks import MAX_CANDIDATES, Stock, search_stocks
 from core_watchlist import RESERVED_NAMES, WATCHLIST_PATH, add_codes, group_names, name_error
 
@@ -134,7 +135,7 @@ class StockSearchBox(ttk.Frame):
         self.candidates = search_stocks(self.index, query, self.limit)
         self.candidate_list.delete(0, "end")
         for stock in self.candidates:
-            self.candidate_list.insert("end", f"{stock.code}  {stock.name}  ({stock.market})")
+            self.candidate_list.insert("end", f"{display_code(stock.code)}  {stock.name}  ({stock.market})")
         if self.candidates:
             self.candidate_list.selection_set(0)
             self._show_candidates()

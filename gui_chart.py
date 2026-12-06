@@ -68,7 +68,8 @@ from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from gui_theme import apply_theme
-from core_gather import csv_path_for, load_saved
+from core_gather import csv_path_for, load_saved, resolve_code
+from core_markets import display_code
 from core_chartstore import chart_mtime, delete_chart, load_chart, save_chart
 from core_settings import app_title, load_settings, market_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
@@ -294,7 +295,7 @@ class ChartFrame(ttk.Frame):
         # 銘柄コードまたは銘柄名の一部で探す。銘柄一覧にないコード(上場廃止など)も、そのまま入力して表示できる
         if self.searchable:
             try:
-                index = stock_index(load_listed())
+                index = stock_index(load_listed(us=True))  # 米国株・米国指数も探せる
             except FileNotFoundError:  # 銘柄一覧がなくても、コードの入力で表示できるようにする
                 index = []
             self.search = StockSearchBox(
@@ -444,7 +445,8 @@ class ChartFrame(ttk.Frame):
         bottom.xaxis.set_major_formatter(FuncFormatter(self._format_date))
         if self.ax_vol:
             self.ax_vol.yaxis.set_major_locator(MaxNLocator(nbins=3))
-            self.ax_vol.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
+            # 出来高のない指数(^VIX など)は目盛りが 1 未満になるので、その目盛りは出さない
+            self.ax_vol.yaxis.set_major_formatter(FuncFormatter(lambda v, _: "" if 0 < v < 1 else f"{v / 1e6:g}M"))
 
         # 十字線: 縦線は全段に、横線は価格チャートにだけ引く。普段は隠しておく
         style = {"color": CROSSHAIR_COLOR, "linewidth": 0.8, "linestyle": "--", "visible": False, "zorder": 5}
@@ -479,7 +481,7 @@ class ChartFrame(ttk.Frame):
 
     def set_code(self, code: str) -> None:
         """表示する銘柄を変える。"""
-        code = code.strip().upper().removesuffix(".T")
+        code = resolve_code(code)  # 7203.T・AAPL・^GSPC などの形も受け付ける
         if not code:
             return
         daily = load_saved(csv_path_for(code))
@@ -492,7 +494,7 @@ class ChartFrame(ttk.Frame):
             return
         self.code = code
         self.daily = daily.dropna()
-        self.name_var.set(f"{code} {self.names.get(code, '')}".strip())
+        self.name_var.set(f"{display_code(code)} {self.names.get(code, '')}".strip())
         if self.persist:
             self._load_chart(code)  # 銘柄の表示と図形(ファイルがなければ既定の表示・図形なし)
         self.drawings = self.drawings_by_code.setdefault(code, [])
@@ -514,7 +516,7 @@ class ChartFrame(ttk.Frame):
             width = hi - lo
         self.code = code
         self.daily = daily
-        self.name_var.set(f"{code} {self.names.get(code, '')}".strip())
+        self.name_var.set(f"{display_code(code)} {self.names.get(code, '')}".strip())
         self.drawings = self.drawings_by_code.setdefault(code, [])
         self.pending = self.preview = self.drag = None
         self.bars = resample(self.daily, TIMEFRAMES[self.timeframe_var.get()][0])

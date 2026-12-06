@@ -12,6 +12,8 @@ ToreCan の銘柄キーは、市場をプレフィックスで見分ける。
     csv_name("U_AAPL")      # "U_AAPL.csv"
     yahoo_ticker("U_BRK-B") # "BRK-B"
     market_of("U_GSPC").currency  # "USD"
+    display_code("U_GSPC")  # "^GSPC"(画面に出すコード)
+    format_price("U_AAPL", 345.87)  # "$345.87"
 """
 
 from dataclasses import dataclass
@@ -80,6 +82,23 @@ def us_code(ticker: str) -> str:
     Wikipedia の表記(BRK.B)は yfinance の表記(BRK-B)に直す。指数は ^ を除く(^GSPC -> U_GSPC)。
     """
     return US_PREFIX + ticker.strip().upper().replace(".", "-").removeprefix("^")
+
+
+def is_index(code: str) -> bool:
+    """指数か(通貨の値ではなく、ポイント)。"""
+    return code in US_INDICES
+
+
+def display_code(code: str) -> str:
+    """画面に出すコード("7203" -> "7203"、"U_AAPL" -> "AAPL"、"U_GSPC" -> "^GSPC")。"""
+    return yahoo_ticker(code) if market_of(code) is US else code
+
+
+def format_price(code: str, value: float) -> str:
+    """株価の表示。東証は円(1,234.5)、米国株はドル($345.87)、指数はポイント(7,297.07)。"""
+    if market_of(code) is US:
+        return f"{value:,.2f}" if is_index(code) else f"${value:,.2f}"
+    return f"{value:,.1f}"
 
 
 def parse_code(text: str) -> str:

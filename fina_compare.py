@@ -30,6 +30,11 @@
     グラフ: 各銘柄の実額(億円)の棒グラフ(期ごとに銘柄を並べる)。折れ線: 一番古い期を 100 にした指数の折れ線。
     数値表: 実額 / 前期比 / 営業利益率。
 
+米国株・米国指数(U_AAPL・U_GSPC など。core_markets.py)も同じグループに入れて比べられる。
+株価は米国株は $、指数はポイントで出す。米国のバリュエーション・財務・業績は取得しない(「—」)。
+売買代金は円の列なので、米国の銘柄は「—」(円換算はしない)。騰落率・トレンド・値動き・相関は
+通貨によらない比率なので、そのまま比べられる(ベンチマークに ^GSPC・^IXIC も選べる)。
+
 株価データの中に、数日だけ桁の違う値(分割の調整の誤りなど)があると、その日を除いて計算する
 (除いた日は、下のお知らせ欄に出す)。
 
@@ -96,7 +101,8 @@ from core_compare import (
     fetch_financials, growth, indexed, technical_metrics,
 )
 from core_asset_value import HoldingInfo, asset_mtime, load_holdings
-from core_gather import BASE_DIR, csv_path_for, load_saved
+from core_gather import BASE_DIR, csv_path_for, load_saved, resolve_code
+from core_markets import US, display_code, format_price, market_of
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
     WATCHLIST_PATH, RESERVED_NAMES, add_codes, create_group, delete_group, load_groups, merge_groups, name_error,
@@ -335,7 +341,19 @@ def equity_ratio(ticker) -> float | None:
 
 
 def fetch_quote(code: str) -> Quote:
-    """yfinance から 1 銘柄の株価と指標を取得する(取得用のスレッドで動く)。"""
+    """yfinance から 1 銘柄の株価と指標を取得する(取得用のスレッドで動く)。
+
+    米国株・米国指数は、バリュエーション・財務を今は取得しない(「—」)。株価だけ保存済みの日足の終値から出す。
+    """
+    if market_of(code) is US:
+        try:
+            daily = load_saved(csv_path_for(code))
+        except (OSError, ValueError):
+            daily = None
+        close = daily["Close"].dropna() if daily is not None else []
+        if len(close) == 0:
+            return Quote(error="株価データがありません")
+        return Quote(values={"price": float(close.iloc[-1])})
     ticker = yf.Ticker(f"{code}.T")
     try:
         info = ticker.info
@@ -526,7 +544,7 @@ class CompareApp(ttk.Frame):
         self.settings = settings  # compare.json の内容(ttk の state() と名前が重ならないよう settings にする)
         self.groups = shared_groups(groups)  # ふつうのグループ(watchlist.json。ウォッチリストと共有)
         self.groups_mtime = watchlist_mtime()
-        self.listed = load_listed()
+        self.listed = load_listed(us=True)  # 東証と米国(米国株・米国指数も比べられる)
         self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有資産(資産管理の保有から)
         self.holding_codes: list[str] = list(self.holdings)
         self.asset_mtime = asset_mtime()
@@ -879,6 +897,8 @@ class CompareApp(ttk.Frame):
                 return None
             return {"hold_qty": holding.quantity, "hold_value": holding.value, "hold_weight": holding.weight,
                     "hold_unrealized": holding.unrealized_pct}[column]
+        if column == "turnover20" and market_of(code) is US:
+            return None  # 売買代金は円の列なので、ドルの米国株は出さない(円換算は今はしない)
         if column in TECH_COLUMNS:
             tech = self.techs.get(code)
             return tech.values.get(column) if tech and not tech.error else None
@@ -1084,8 +1104,8 @@ class CompareApp(ttk.Frame):
 
     def label_of(self, code: str) -> MatrixLabel:
         if code == self.benchmark:
-            return MatrixLabel(code, f"★{code}", BENCHMARKS.get(code, self.stock_name(code)))
-        return MatrixLabel(code, code, self.stock_name(code))
+            return MatrixLabel(code, f"★{display_code(code)}", BENCHMARKS.get(code, self.stock_name(code)))
+        return MatrixLabel(code, display_code(code), self.stock_name(code))
 
 
 # ---- ビュー: 比較表 ----
@@ -1197,10 +1217,12 @@ class TableView(ttk.Frame):
         elif quote.error:
             numbers = ["取得失敗"] + [""] * (len(columns) - 1)
         else:
-            numbers = [format_value(c, self.app.value(code, c)) for c in columns]
+            # 株価は通貨で表示を変える(東証は円、米国株は $、指数はポイント)
+            numbers = [format_price(code, v) if c == "price" and (v := self.app.value(code, c)) is not None
+                       else format_value(c, self.app.value(code, c)) for c in columns]
         tech = [format_value(c, self.app.value(code, c)) for c in TECH_COLUMNS]
         holding = [format_value(c, self.app.value(code, c)) for c in HOLDING_COLUMNS]
-        return (self.app.stock_name(code), code, self.app.stock_market(code), *numbers, *tech, *holding)
+        return (self.app.stock_name(code), display_code(code), self.app.stock_market(code), *numbers, *tech, *holding)
 
     def sorted_codes(self) -> list[str]:
         column, codes = self.sort_column, self.app.codes
@@ -1717,7 +1739,7 @@ class FinancialsView(ttk.Frame):
             financials = self.app.financials.get(code)
             years = aligned_years(financials, count)
             latest = next((y for y in reversed(years) if y), None)
-            display = [code, self.app.stock_name(code), fiscal_month(latest.end) if latest else MISSING]
+            display = [display_code(code), self.app.stock_name(code), fiscal_month(latest.end) if latest else MISSING]
             keys = [code, display[1], latest.end[5:7] if latest else None]
             if kind == "amount":
                 values = [y.item(item) if y else None for y in years]
@@ -1802,7 +1824,7 @@ class ExcelWriter:
         for code in app.table.sorted_codes():  # 画面の並び順
             quote = app.quotes.get(code)
             tech = app.techs.get(code)
-            texts = {"name": app.stock_name(code), "code": code, "market": app.stock_market(code)}
+            texts = {"name": app.stock_name(code), "code": display_code(code), "market": app.stock_market(code)}
             for i, column in enumerate(columns, start=1):
                 if column in texts:
                     value = texts[column]
@@ -2023,7 +2045,7 @@ def main() -> int:
             args = args[:index] + args[index + 2:]
         if settings["selected_group"] not in (HOLDINGS_GROUP, *names):
             settings["selected_group"] = names[0] if names else HOLDINGS_GROUP
-        added = [code.upper().removesuffix(".T") for code in args]
+        added = [resolve_code(code) for code in args]  # 7203・U_AAPL・^GSPC・AAPL などの形
         if added and names:  # 選んでいるグループ(保有資産のときは先頭のふつうのグループ)に追加する
             target = settings["selected_group"] if settings["selected_group"] in names else names[0]
             add_codes(target, added)

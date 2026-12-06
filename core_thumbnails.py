@@ -270,6 +270,8 @@ def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: Thumbna
         ax_vol.set_ylim(0, max(bars["Volume"].max(), 1) * 1.1)
         ax_vol.yaxis.set_major_locator(MaxNLocator(nbins=2))
         ax_vol.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
+        if bars["Volume"].max() <= 0:  # 出来高のない指数(^VIX など)は、目盛りを出さない
+            ax_vol.set_yticks([])
         ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
 
         # 横軸は足の番号(休日の隙間を作らない)。日付は下の段にだけ出す
@@ -304,11 +306,15 @@ def _remove_old(code: str, keep: Path) -> None:
 
     ファイル名は <コード>_<最終日>_<合図の日>_<ハッシュ>.png。最終日とハッシュが keep と同じもの
     (合図の日だけが違う、今も使うもの)は残す。
+    米国の銘柄はコードに _ を含む(U_AAPL)ので、コードの後ろだけを _ で分ける。
     """
-    _, last, _, digest = keep.stem.split("_")
+    def parts_of(path: Path) -> list[str]:
+        return path.stem[len(code) + 1:].split("_")  # [最終日, 合図の日, ハッシュ]
+
+    last, _, digest = parts_of(keep)
     for old in THUMBNAIL_DIR.glob(f"{code}_*.png"):
-        parts = old.stem.split("_")
-        current = len(parts) == 4 and parts[1] == last and parts[3] == digest
+        parts = parts_of(old)
+        current = len(parts) == 3 and parts[0] == last and parts[2] == digest
         if old != keep and not current:
             try:
                 old.unlink()

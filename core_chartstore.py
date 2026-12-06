@@ -24,7 +24,8 @@ from core_settings import APP_DIR
 
 CHART_DIR = APP_DIR / "charts"
 FORMAT_VERSION = 1
-CODE_PATTERN = re.compile(r"[0-9A-Z]{1,10}")  # ファイル名に使えるコード(銘柄コード・ETF など)
+# ファイル名に使えるコード(銘柄コード・ETF・米国の U_AAPL・U_BRK-B など)
+CODE_PATTERN = re.compile(r"[0-9A-Z][0-9A-Z_\-]{0,15}")
 
 
 def chart_path(code: str) -> Path | None:

@@ -129,6 +129,19 @@ def listed_codes(listed_csv: Path) -> list[str]:
     return df["コード"].dropna().tolist()
 
 
+def resolve_code(text: str) -> str:
+    """入力された銘柄を銘柄キーにする(core_markets.parse_code)。
+
+    "AAPL" のように U_ を付けずに入れたティッカーは、東証にその CSV がなく米国にあれば、米国の銘柄とみなす。
+    """
+    code = parse_code(text)
+    if code and not csv_path_for(code).exists():
+        us = parse_code(f"U_{code}")
+        if csv_path_for(us).exists():
+            return us
+    return code
+
+
 def csv_path_for(code: str) -> Path:
     """銘柄の株価 CSV("7203" -> T7203.csv、"U_AAPL" -> U_AAPL.csv)。"""
     return STOCK_DATABASE_DIR / csv_name(code)

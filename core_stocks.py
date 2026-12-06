@@ -1,6 +1,8 @@
 """銘柄一覧の読み込みと、銘柄の検索(GUI を含まない部分)。
 
 listed_stocks フォルダの最新の銘柄一覧 CSV(core_listup_stocks.py で生成)を読み込む。
+us=True のときは、米国の銘柄一覧(U2612.csv など。core_listup_us.py で生成)も続けて読む
+(米国の銘柄キーは U_AAPL の形。core_markets.py)。米国の銘柄一覧がなければ東証だけ。
 銘柄の検索では、銘柄コードまたは銘柄名の一部で銘柄を探す。
 全角・半角、大文字・小文字、ひらがな・カタカナは区別しない。
 
@@ -19,6 +21,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from core_gather import EXCLUDED_MARKETS, latest_listed_stocks_csv
+from core_markets import US, display_code
 
 MAX_CANDIDATES = 50  # 検索で返す銘柄の最大の数
 
@@ -26,20 +29,40 @@ MAX_CANDIDATES = 50  # 検索で返す銘柄の最大の数
 HIRAGANA_TO_KATAKANA = {c: c + 0x60 for c in range(0x3041, 0x3097)}
 
 
-def load_listed() -> pd.DataFrame:
-    """最新の銘柄一覧を読み込む(コードが行の名前。core_gather.py が取得しない市場は除く)。"""
+def _read_us_listed() -> pd.DataFrame | None:
+    """米国の最新の銘柄一覧。なければ None。"""
+    try:
+        return pd.read_csv(latest_listed_stocks_csv(US), dtype=str, encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+
+
+def load_listed(us: bool = False) -> pd.DataFrame:
+    """最新の銘柄一覧を読み込む(コードが行の名前。core_gather.py が取得しない市場は除く)。
+
+    us=True なら、米国の銘柄一覧も後ろに足す(東証の銘柄の後に、U_AAPL などの行が並ぶ)。
+    """
     listed = pd.read_csv(latest_listed_stocks_csv(), dtype=str, encoding="utf-8-sig")
     listed = listed[~listed["市場・商品区分"].isin(EXCLUDED_MARKETS)].dropna(subset=["コード"])
+    if us:
+        us_listed = _read_us_listed()
+        if us_listed is not None:
+            listed = pd.concat([listed, us_listed.dropna(subset=["コード"])], ignore_index=True)
     return listed.set_index("コード")
 
 
 def load_stock_names() -> dict[str, str]:
-    """最新の銘柄一覧から、コード -> 銘柄名 の辞書を作る。銘柄一覧がなければ空の辞書。"""
+    """最新の銘柄一覧(東証と米国)から、コード -> 銘柄名 の辞書を作る。銘柄一覧がなければ空の辞書。"""
+    names = {}
     try:
         listed = pd.read_csv(latest_listed_stocks_csv(), dtype=str, encoding="utf-8-sig")
+        names.update(zip(listed["コード"], listed["銘柄名"]))
     except FileNotFoundError:
-        return {}
-    return dict(zip(listed["コード"], listed["銘柄名"]))
+        pass
+    us_listed = _read_us_listed()
+    if us_listed is not None:
+        names.update(zip(us_listed["コード"], us_listed["銘柄名"]))
+    return names
 
 
 def normalize(text: str) -> str:
@@ -62,7 +85,8 @@ def stock_index(listed: pd.DataFrame) -> list[Stock]:
     names = listed["銘柄名"].fillna("")
     markets = listed["市場・商品区分"].fillna("")
     return [
-        Stock(code, name, market.split("（")[0], normalize(code), normalize(name))
+        # 米国の銘柄は、U_ を除いたティッカー(AAPL・^GSPC)で探せるようにする
+        Stock(code, name, market.split("（")[0], normalize(display_code(code)), normalize(name))
         for code, name, market in zip(listed.index, names, markets)
     ]
 

@@ -22,9 +22,14 @@
 株価は取得しない。stock_database フォルダの保存済みデータだけを使うので、
 先に core_gather.py で株価を取得しておくこと。
 
+米国株・米国指数(S&P 500・Nasdaq-100 の構成銘柄と主な指数。core_markets.py)も、東証の銘柄と同じように
+検索して登録できる(同じグループに混ぜてよい)。一覧のコードはティッカー(AAPL・^GSPC)で出し、
+終値は米国株はドル($345.87)、指数はポイントで出す。
+
 使い方:
     python fina_watchlist.py         # 前回の状態で起動
     python fina_watchlist.py 7203    # 指定した銘柄を選んだ状態で起動(登録していなければチャートだけ)
+    python fina_watchlist.py U_AAPL  # 米国株・米国指数は U_ + ティッカー(^GSPC・AAPL の形でもよい)
 
 操作:
     グループ        上の欄で選ぶ。「新規」「名前変更」「削除」ボタンで編集する(保有一覧は編集できない)
@@ -61,7 +66,8 @@ from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, load_settings, update_settings
 from core_thumbnails import current_style
 from core_asset_value import asset_mtime, load_holdings
-from core_gather import csv_path_for, load_saved
+from core_gather import csv_path_for, load_saved, resolve_code
+from core_markets import display_code, format_price
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
     HOLDINGS_LIST, WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
@@ -113,7 +119,7 @@ class WatchlistFrame(ttk.Frame):
 
     def __init__(self, master, data: dict):
         super().__init__(master)
-        self.listed = load_listed()
+        self.listed = load_listed(us=True)  # 東証と米国(米国株・米国指数も登録できる。グループに混ぜてよい)
         # 保有一覧(固定のグループ)の銘柄。資産管理の保有から作る(評価額の大きい順)
         self.asset_mtime = asset_mtime()
         self.holding_codes: list[str] = list(load_holdings())
@@ -410,7 +416,7 @@ class WatchlistFrame(ttk.Frame):
                 return
         if csv_path_for(code).exists():
             self.chart.set_code(code)
-            self.status_var.set(f"{code} はウォッチリストに登録されていません(チャートだけ表示しています)。")
+            self.status_var.set(f"{display_code(code)} はウォッチリストに登録されていません(チャートだけ表示しています)。")
 
     def add_stock(self, code: str) -> None:
         """銘柄を選択中のグループに登録して選ぶ。登録済みなら選ぶだけ。"""
@@ -422,7 +428,7 @@ class WatchlistFrame(ttk.Frame):
             return
         self._refresh_stocks(select=code)
         if not added:
-            self.status_var.set(f"{code} {self._stock_name(code)} は、このグループに登録済みです。")
+            self.status_var.set(f"{display_code(code)} {self._stock_name(code)} は、このグループに登録済みです。")
         self.save()
 
     def remove_stock(self) -> None:
@@ -473,7 +479,8 @@ class WatchlistFrame(ttk.Frame):
                 self.quotes[code] = ("データなし", "")
             else:
                 change = (close.iloc[-1] / close.iloc[-2] - 1) * 100 if len(close) > 1 else math.nan
-                self.quotes[code] = (f"{close.iloc[-1]:,.1f}", "" if math.isnan(change) else f"{change:+.2f}%")
+                # 東証は円、米国株はドル($)、指数はポイントで出す(core_markets.format_price)
+                self.quotes[code] = (format_price(code, close.iloc[-1]), "" if math.isnan(change) else f"{change:+.2f}%")
         return self.quotes[code]
 
     def _refresh_stocks(self, select: str | None = None):
@@ -481,7 +488,7 @@ class WatchlistFrame(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         codes = self.group["codes"]
         for code in codes:
-            self.tree.insert("", "end", iid=code, values=(code, self._stock_name(code), *self._quote(code)))
+            self.tree.insert("", "end", iid=code, values=(display_code(code), self._stock_name(code), *self._quote(code)))
         if codes:
             self.status_var.set("")
         elif self.is_holdings:
@@ -503,7 +510,7 @@ class WatchlistFrame(ttk.Frame):
         if not csv_path_for(code).exists():
             # チャートを表示できないので、前の銘柄のままにして理由を出す
             self.status_var.set(
-                f"{code} {self._stock_name(code)} の株価データがありません。\n"
+                f"{display_code(code)} {self._stock_name(code)} の株価データがありません。\n"
                 f"先に python core_gather.py {code} を実行してください。",
             )
         elif code != self.chart.code:
@@ -531,7 +538,7 @@ class WatchlistFrame(ttk.Frame):
         for code in codes:
             close, change = self._quote(code)
             detail = "株価データがありません" if close == "データなし" else f"終値 {close}  {change}".rstrip()
-            items.append(ThumbItem(code, f"{self._stock_name(code)}({code})".lstrip(), detail))
+            items.append(ThumbItem(code, f"{self._stock_name(code)}({display_code(code)})".lstrip(), detail))
         self.grid_view.set_items(items, self.marks, "このグループには銘柄がありません。")
         selected = self.tree.selection()
         self.grid_view.select(selected[0] if selected else None)
@@ -614,7 +621,7 @@ def main() -> int:
         return 1
     frame.pack(fill="both", expand=True)
     if len(sys.argv) > 1:  # 引数の銘柄を選んだ状態で起動する(python fina_watchlist.py 7203)
-        frame.show_code(sys.argv[1].upper().removesuffix(".T"))
+        frame.show_code(resolve_code(sys.argv[1]))  # 7203・U_AAPL・^GSPC・AAPL などの形
 
     def on_close():
         # 最後に描いた図形や表示の設定を保存する。保存できなければ、閉じるかどうかを尋ねる
