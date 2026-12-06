@@ -353,7 +353,7 @@ def fetch_quote(code: str) -> Quote:
 
     米国株・米国指数は、バリュエーション・財務を今は取得しない(「—」)。株価だけ保存済みの日足の終値から出す。
     """
-    if market_of(code) is not JP:  # 米国株・米国指数・金利・FX
+    if market_of(code) is not JP:  # 米国株・米国指数・金利・FX・コモディティ・暗号通貨
         try:
             daily = load_saved(csv_path_for(code))
         except (OSError, ValueError):
@@ -554,7 +554,7 @@ class CompareApp(ttk.Frame):
         self.settings = settings  # compare.json の内容(ttk の state() と名前が重ならないよう settings にする)
         self.groups = shared_groups(groups)  # ふつうのグループ(watchlist.json。ウォッチリストと共有)
         self.groups_mtime = watchlist_mtime()
-        self.listed = load_listed(us=True, rates=True, fx=True)  # 東証と米国(米国株・米国指数)と金利と FX
+        self.listed = load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True)  # 東証・米国・金利・FX・コモディティ・暗号通貨
         self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有資産(資産管理の保有から)
         self.holding_codes: list[str] = list(self.holdings)
         self.asset_mtime = asset_mtime()
@@ -903,7 +903,8 @@ class CompareApp(ttk.Frame):
             if is_rate(code):  # 金利は騰落率などを出さない(利回りがマイナスの時期もあり、計算できない)
                 self.techs[code] = TechMetrics(error="金利は「金利」のタブで見ます")
                 continue
-            self.techs[code] = technical_metrics(self.daily(code), bench)
+            # ボラティリティの年率換算は市場の 1 年の足の数で(暗号通貨は 365 日)
+            self.techs[code] = technical_metrics(self.daily(code), bench, market_of(code).bars_per_year)
 
     def value(self, code: str, column: str) -> float | None:
         """比較表の値(指標は取得した値、テクニカルは計算した値、保有の列は資産管理の保有)。"""

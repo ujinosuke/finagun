@@ -118,8 +118,8 @@ class WatchlistFrame(ttk.Frame):
 
     def __init__(self, master, data: dict):
         super().__init__(master)
-        # 東証と米国(米国株・米国指数)と金利(国債の利回り)と FX。どれも登録でき、グループに混ぜてよい
-        self.listed = load_listed(us=True, rates=True, fx=True)
+        # 東証と米国(米国株・米国指数)と金利(国債の利回り)と FX・コモディティ・暗号通貨。どれも登録でき、グループに混ぜてよい
+        self.listed = load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True)
         # 保有一覧(固定のグループ)の銘柄。資産管理の保有から作る(評価額の大きい順)
         self.asset_mtime = asset_mtime()
         self.holding_codes: list[str] = list(load_holdings())

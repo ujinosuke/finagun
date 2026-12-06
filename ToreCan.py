@@ -48,7 +48,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import core_gather
 import core_listup_stocks
-from core_markets import FX, RATE_MARKETS, US, display_code
+from core_markets import COMMODITY, CRYPTO, FX, RATE_MARKETS, US, Market, display_code
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
@@ -303,10 +303,12 @@ class DataCard:
                 self.queue.put(("listed", core_listup_stocks.update_listed()))
                 us = core_gather.data_status(market=US)
                 rates = [core_gather.data_status(market=m) for m in RATE_MARKETS]  # 米国債・日本国債の利回り
-                fx = core_gather.data_status(market=FX)
-                # 米国・FX の株価も一覧もなければ、その行は出さない
+                # FX・コモディティ・暗号通貨。データも一覧もなければ、その行は出さない
+                others = [(m, st) for m in (FX, COMMODITY, CRYPTO)
+                          if (st := core_gather.data_status(market=m)).files or st.listed_name]
+                # 米国の株価も銘柄一覧もなければ、米国の行は出さない
                 self.queue.put(("status", core_gather.data_status(), us if us.files or us.listed_name else None,
-                                rates, fx if fx.files or fx.listed_name else None))
+                                rates, others))
             except Exception as e:  # noqa: BLE001  調べられなくても、画面は動かし続ける
                 self.queue.put(("status_error", f"{type(e).__name__}: {e}"))
 
@@ -314,7 +316,7 @@ class DataCard:
 
     def _show_status(self, status: core_gather.DataStatus, us: core_gather.DataStatus | None = None,
                      rates: list[core_gather.DataStatus] | None = None,
-                     fx: core_gather.DataStatus | None = None) -> None:
+                     others: list[tuple[Market, core_gather.DataStatus]] | None = None) -> None:
         self.status = status
         if status.files == 0:
             self.latest_var.set("株価データがありません")
@@ -342,11 +344,13 @@ class DataCard:
                 notes.append(f"金利  最終日 {' / '.join(parts)}  {'✓ 最新' if fresh else '更新が必要'}")
                 if not fresh:
                     self.latest_label.configure(foreground=WARNING)
-            if fx is not None:  # FX(最終日はロンドンの日付。当日の足は日付が変わるまで未確定)
-                fx_state = "✓ 最新" if fx.up_to_date else f"更新が必要({fx.expected} まで)"
-                notes.append(f"FX  最終日 {fx.latest or 'なし'}  {fx_state}  収録 {fx.files:,} ペア"
-                             + (f"(データのないペア {fx.listed_missing:,})" if fx.listed_missing else ""))
-                if not fx.up_to_date:
+            # FX(ロンドンの日付)・コモディティ(東部時間)・暗号通貨(UTC の日付。週末もある)。当日の足は確定してから
+            for market, other in others or []:
+                unit = "ペア" if market is FX else "銘柄"
+                other_state = "✓ 最新" if other.up_to_date else f"更新が必要({other.expected} まで)"
+                notes.append(f"{market.name}  最終日 {other.latest or 'なし'}  {other_state}  収録 {other.files:,} {unit}"
+                             + (f"(データのない{unit} {other.listed_missing:,})" if other.listed_missing else ""))
+                if not other.up_to_date:
                     self.latest_label.configure(foreground=WARNING)
             self.count_var.set("\n".join(notes))
         self.home.listed_card.show(status.listed_name)
@@ -383,6 +387,17 @@ class DataCard:
             fx_codes = core_gather.listed_codes(fx_csv)
             codes += fx_codes
             target += f"、FX {fx_csv.name} の {len(fx_codes):,} ペア"
+        commodities = core_gather.commodity_codes()  # コモディティ(決まった 19 本)も一緒に更新する
+        codes += commodities
+        target += f"、コモディティ {len(commodities)} 本"
+        try:  # 暗号通貨の一覧があれば、暗号通貨も一緒に更新する
+            crypto_csv = core_gather.latest_listed_stocks_csv(CRYPTO)
+        except FileNotFoundError:
+            crypto_csv = None
+        if crypto_csv is not None:
+            crypto_codes = core_gather.listed_codes(crypto_csv)
+            codes += crypto_codes
+            target += f"、暗号通貨 {crypto_csv.name} の {len(crypto_codes):,} 銘柄"
         if not messagebox.askyesno(
             APP_NAME, f"{target}の株価を取得・更新します。\n"
                       "数分かかります(初回は数十分)。始めますか?", parent=self.card,

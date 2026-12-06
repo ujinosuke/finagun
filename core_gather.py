@@ -21,6 +21,8 @@ ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具�
     python core_gather.py U_AAPL ^GSPC # 米国の銘柄は U_ + ティッカー、指数は ^ 付きでも指定できる
     python core_gather.py --rates      # 日米の国債の利回り(R_US10Y・R_JP10Y など)を取得・更新
     python core_gather.py --fx         # FX のペアの一覧(F2612.csv など)の全ペアを取得・更新
+    python core_gather.py --commodities # コモディティ(金・原油などの先物 19 本)を取得・更新
+    python core_gather.py --crypto     # 暗号通貨の一覧(K2612.csv など)の全組み合わせを取得・更新
 
 金利(国債の利回り。core_markets.py の「金利」)も同じ CSV の形で保存する(Close に利回り %)。
 米国債(R_US...)は yfinance の金利指数(^TNX など)をここで取り、日本国債(R_JP...)は core_rates.py が
@@ -28,6 +30,10 @@ ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具�
 
 FX(通貨ペア。F_USDJPY の形。core_markets.py)も同じ流れで取る。対象はペアの一覧(F2612.csv など。
 core_listup_fx.py で作る)。日付はロンドンの日付で、当日の足は日付が変わるまで保存しない。週末の足は保存しない。
+
+コモディティ(C_GC の形。決まった表 core_markets.COMMODITIES)と暗号通貨(K_BTCJPY の形。一覧は K2612.csv など。
+core_listup_crypto.py で作る)も同じ流れで取る。暗号通貨は UTC の日付で、週末の足もある。UTC の当日の足は保存しない。
+取得の開始日は市場ごと(暗号通貨はコインごとにある分だけ。core_markets.Market.start)。
 """
 
 import logging
@@ -49,7 +55,7 @@ except ImportError:
     yf_shared = None
 
 from core_markets import (
-    FX, JP, RATE_JP, RATE_MARKETS, US, Market, code_of_csv, csv_name, csv_pattern, display_code, market_codes, market_of,
+    COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_MARKETS, US, Market, code_of_csv, csv_name, csv_pattern, display_code, market_codes, market_of,
     parse_code, yahoo_ticker,
 )
 from core_settings import APP_DIR, acquire_lock, data_root, release_lock
@@ -131,8 +137,8 @@ def latest_listed_stocks_csv(market: Market = JP) -> Path:
     """listed_stocks フォルダで一番新しい年月の銘柄一覧 CSV を返す(東証は T2610.csv、米国は U2612.csv など)。"""
     csv_files = sorted(LISTED_STOCKS_DIR.glob(f"{market.listed_letter}[0-9][0-9][0-9][0-9].csv"))
     if not csv_files:
-        how = {US: "python core_listup_us.py を実行してください", FX: "python core_listup_fx.py を実行してください"}.get(
-            market, "JPX の data_j.xlsx を置いてください")
+        how = {US: "python core_listup_us.py を実行してください", FX: "python core_listup_fx.py を実行してください",
+               CRYPTO: "python core_listup_crypto.py を実行してください"}.get(market, "JPX の data_j.xlsx を置いてください")
         raise FileNotFoundError(f"{market.name}の銘柄一覧の CSV がありません: {LISTED_STOCKS_DIR}({how})")
     return csv_files[-1]
 
@@ -148,11 +154,14 @@ def resolve_code(text: str) -> str:
     """入力された銘柄を銘柄キーにする(core_markets.parse_code)。
 
     "AAPL" のように U_ を付けずに入れたティッカーは、東証にその CSV がなく米国にあれば、米国の銘柄とみなす。
-    "US10Y" のように R_ を付けずに入れた金利、"USDJPY" のように F_ を付けずに入れた FX も、その CSV があればそのキーにする。
+    "US10Y" のように R_ を付けずに入れた金利、"USDJPY" のように F_ を付けずに入れた FX、"GC" のように C_ を付けずに
+    入れたコモディティ、"BTCJPY" のように K_ を付けずに入れた暗号通貨も、その CSV があればそのキーにする。
+    探す順は 東証 → 米国 → 金利 → FX → コモディティ → 暗号通貨("CL" は米国の Colgate-Palmolive。WTI原油は CL=F・C_CL)。
     """
     code = parse_code(text)
     if code and not csv_path_for(code).exists():
-        for other in (parse_code(f"U_{code}"), parse_code(f"R_{code}"), parse_code(f"F_{code}")):
+        for prefix in ("U_", "R_", "F_", "C_", "K_"):
+            other = parse_code(f"{prefix}{code}")
             if csv_path_for(other).exists():
                 return other
     return code
@@ -161,6 +170,11 @@ def resolve_code(text: str) -> str:
 def rate_codes() -> list[str]:
     """日米の国債の利回りのキー(米国債・日本国債。core_markets の US_RATES・JP_RATES)。"""
     return [code for market in RATE_MARKETS for code in market_codes(market)]
+
+
+def commodity_codes() -> list[str]:
+    """コモディティのキー(core_markets.COMMODITIES)。"""
+    return market_codes(COMMODITY)
 
 
 def csv_path_for(code: str) -> Path:
@@ -203,9 +217,10 @@ def clean(raw: pd.DataFrame, market: Market = JP) -> pd.DataFrame:
     df.index = df.index.normalize()
     df.index.name = "Date"
     # 1467.4000244140625 のような浮動小数点の誤差を丸める。
-    # FX は 1.0813150405883789 のような値で、表示に小数 5 桁を使うので 6 桁まで残す(core_markets.price_digits)
-    df[PRICE_COLUMNS] = df[PRICE_COLUMNS].round(6 if market.kind == "fx" else 4)
-    df["Volume"] = df["Volume"].fillna(0).astype("int64")
+    # FX は 1.0813150405883789 のような値で、表示に小数 5 桁を使うので 6 桁まで残す(core_markets.price_digits)。
+    # 暗号通貨は DOGE/USD 0.04895 のように安いものがあるので 8 桁まで残す
+    df[PRICE_COLUMNS] = df[PRICE_COLUMNS].round({"fx": 6, "crypto": 8}.get(market.kind, 4))
+    df["Volume"] = df["Volume"].fillna(0).round().astype("int64")
     if market.kind == "rate":
         # 金利指数は 10 倍の表記(42.5 = 4.25%)で返ることがあるので、% にそろえる(20% を超える利回りはないとみなす)
         scaled = df["Close"] > RATE_SCALE_LIMIT
@@ -309,9 +324,16 @@ class Gatherer:
         self.results[code] = f"[失敗] {message}" + (f"({reason})" if reason else "")
 
     def fetch_full(self, codes: list[str], reason: str = "新規") -> None:
-        """全期間を取得して、ファイルを作る(上書きする)。"""
+        """全期間を取得して、ファイルを作る(上書きする)。開始日は市場ごと(core_markets.Market.start)。"""
+        by_start = defaultdict(list)
+        for code in codes:
+            by_start[market_of(code).start or START_DATE].append(code)
+        for start, start_codes in by_start.items():
+            self._fetch_full(start_codes, start, reason)
+
+    def _fetch_full(self, codes: list[str], start: str, reason: str) -> None:
         for batch in in_batches(codes):
-            for code, df in self._download(batch, START_DATE).items():
+            for code, df in self._download(batch, start).items():
                 if df.empty:
                     self._fail(code, "データを取得できません")
                     continue
@@ -428,9 +450,12 @@ def expected_last_day(now: datetime | None = None, market: Market = JP) -> str:
     """データがそろっているはずの最終日。取引所の時刻で ready_hour 時より前なら前の平日まで。
 
     祝日は考えない(祝日の翌日などは「更新が必要」と出ることがあるが、更新しても「更新分なし」になるだけ)。
+    週末も取引する市場(暗号通貨)は、週末も飛ばさない(UTC の前の日まであれば最新)。
     """
     now = (now or datetime.now(market.timezone)).astimezone(market.timezone)
     day = now.date() - timedelta(days=1 if now.hour < market.ready_hour else 0)
+    if market.weekends:
+        return day.isoformat()
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     for _ in range(market.lag_days):  # 公表の遅れ(日本国債の利回りは翌営業日に出ることが多い)
@@ -462,7 +487,7 @@ def data_status(now: datetime | None = None, market: Market = JP) -> DataStatus:
     latest = max(dated, key=lambda day: (dated[day], day)) if dated else None
     behind = sum(n for day, n in last_days.items() if latest is None or day < latest)
     saved = {code_of_csv(p.stem) for p in paths}
-    if market.kind == "rate":  # 金利は銘柄一覧がなく、キーが決まっている(core_markets)
+    if not market.listed_letter:  # 金利・コモディティは銘柄一覧がなく、キーが決まっている(core_markets)
         return DataStatus(len(paths), latest, behind, expected_last_day(now, market), None,
                           sum(1 for code in market_codes(market) if code not in saved))
     try:
@@ -485,6 +510,13 @@ def main() -> int:
         listed_csv = latest_listed_stocks_csv(FX)
         codes = listed_codes(listed_csv)
         print(f"{listed_csv.name} に載っている {len(codes)} ペア(FX)を取得します")
+    elif args == ["--commodities"]:
+        codes = commodity_codes()
+        print(f"コモディティ {len(codes)} 本を取得します")
+    elif args == ["--crypto"]:
+        listed_csv = latest_listed_stocks_csv(CRYPTO)
+        codes = listed_codes(listed_csv)
+        print(f"{listed_csv.name} に載っている {len(codes)} 銘柄(暗号通貨)を取得します")
     elif args and args != ["--us"]:
         codes = [parse_code(code) for code in args]
     elif args == ["--us"]:

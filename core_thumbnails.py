@@ -290,6 +290,8 @@ def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: Thumbna
             if bars["Volume"].max() <= 0:  # 出来高のない指数(^VIX など)は、目盛りを出さない
                 ax_vol.set_yticks([])
         ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        if high >= 1e6:  # BTC/JPY のように大きい値は、軸の外の「1e7」の表記にせず、100 万単位(12.5M)で出す
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
 
         # 横軸は足の番号(休日の隙間を作らない)。日付は下の段にだけ出す
         dates = bars.index

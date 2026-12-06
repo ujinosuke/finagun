@@ -47,7 +47,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 # 相関の期間(表示名 -> リターンの日数。None は全期間)
 CORRELATION_PERIODS = {"3か月": 60, "6か月": 120, "1年": 250, "全期間": None}
 
-US_NOT_SUPPORTED = "米国株・金利・FX の業績・バリュエーションは未対応です"
+US_NOT_SUPPORTED = "東証以外(米国株・金利・FX・コモディティ・暗号通貨)の業績・バリュエーションは未対応です"
 
 # ベンチマークの候補(コード -> 連動する指数)。先頭が既定。米国の指数(U_GSPC など)も選べる
 BENCHMARKS = {
@@ -131,8 +131,12 @@ def _last(series: pd.Series) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def technical_metrics(daily: pd.DataFrame | None, bench_close: pd.Series | None = None) -> TechMetrics:
-    """日足(OHLCV)からテクニカル指標を計算する。bench_close はベータの相手(ベンチマークの終値)。"""
+def technical_metrics(daily: pd.DataFrame | None, bench_close: pd.Series | None = None,
+                      bars_per_year: int = TRADING_DAYS) -> TechMetrics:
+    """日足(OHLCV)からテクニカル指標を計算する。bench_close はベータの相手(ベンチマークの終値)。
+
+    bars_per_year は 1 年の足の数(ボラティリティの年率換算。暗号通貨は 365。core_markets.Market.bars_per_year)。
+    """
     if daily is None or len(daily) == 0 or "Close" not in daily:
         return TechMetrics(error="株価データがありません")
     daily = daily.dropna(subset=["Close"])
@@ -169,7 +173,7 @@ def technical_metrics(daily: pd.DataFrame | None, bench_close: pd.Series | None 
     log_returns = np.log(close).diff().dropna()
     for column, period in (("vol20", 20), ("vol60", 60)):
         recent = log_returns.tail(period)
-        values[column] = float(recent.std(ddof=1)) * math.sqrt(TRADING_DAYS) * 100 if len(recent) >= period else None
+        values[column] = float(recent.std(ddof=1)) * math.sqrt(bars_per_year) * 100 if len(recent) >= period else None
 
     # 平均売買代金(20 日。終値 × 出来高。百万円)
     if "Volume" in daily and len(daily) >= 20:
@@ -296,7 +300,7 @@ def _number(value) -> float | None:
 def fetch_financials(code: str) -> Financials:
     """yfinance から 1 銘柄の年次の業績を取得する。取得できなければ error を入れて返す(例外は出さない)。"""
     now = datetime.now().isoformat(timespec="seconds")
-    if market_of(code) is not JP:  # 米国株・米国指数・金利・FX の業績は、今は取得しない(取りに行かない)
+    if market_of(code) is not JP:  # 東証以外の業績は、今は取得しない(取りに行かない)
         return Financials(code, [], market_of(code).currency, now, US_NOT_SUPPORTED)
     try:
         ticker = yf.Ticker(f"{code}.T")

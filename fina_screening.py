@@ -69,7 +69,7 @@ import pandas as pd
 
 from core_condition import CONDITIONS
 from core_gather import APP_DIR, csv_path_for, load_saved
-from core_markets import FX, JP, US, US_INDEX_MARKET, display_code, format_price, market_of
+from core_markets import COMMODITY, CRYPTO, FX, JP, US, US_INDEX_MARKET, display_code, format_price, market_of
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
 from core_stocks import load_listed
 from core_strategies import (
@@ -88,7 +88,8 @@ from gui_widgets import add_to_watchlist, ask_watchlist_group
 
 # 市場の選択肢(表示名 -> (市場, 「市場・商品区分」に含む文字))。先頭が最初に選ばれる。
 # 空文字はその市場のすべて(東証は ETF や REIT も含む。core_gather.py が取得しない市場は除く。
-# 米国は指数を除く構成銘柄。FX はペアの一覧 F2612.csv などの全ペア)
+# 米国は指数を除く構成銘柄。FX はペアの一覧 F2612.csv などの全ペア。コモディティは決まった 19 本、
+# 暗号通貨は組み合わせの一覧 K2612.csv などの全部)
 MARKETS = {
     "プライム": (JP, "プライム"),
     "スタンダード": (JP, "スタンダード"),
@@ -98,6 +99,8 @@ MARKETS = {
     "米国 S&P 500": (US, "S&P 500"),
     "米国 Nasdaq-100": (US, "Nasdaq-100"),
     "FX": (FX, ""),
+    "コモディティ": (COMMODITY, ""),
+    "暗号通貨": (CRYPTO, ""),
 }
 MARKET_ALIASES = {"すべて": "東証すべて"}  # 前の版の名前(--market で使える)
 
@@ -237,7 +240,8 @@ class ScreeningFrame(ttk.Frame):
 
     def __init__(self, master):
         super().__init__(master)
-        self.listed = load_listed(us=True, fx=True)  # 東証と米国と FX(どれを対象にするかは市場の欄で選ぶ)
+        # 東証・米国・FX・コモディティ・暗号通貨(どれを対象にするかは市場の欄で選ぶ。金利は対象にしない)
+        self.listed = load_listed(us=True, fx=True, commodities=True, crypto=True)
         # 定義で書かれたストラテジーだけ、買い条件をプリセットにできる(コードで書いたストラテジーは除く)
         self.strategies = {name: s for name, s in all_strategies().items() if isinstance(s, RuleStrategy)}
         self.user_presets, problems = load_user_presets()
@@ -508,6 +512,8 @@ class ScreeningFrame(ttk.Frame):
         if not codes:
             how = {US: "米国の銘柄一覧は python core_listup_us.py で作り、python core_gather.py --us で株価を取得します。",
                    FX: "FX のペアの一覧は python core_listup_fx.py で作り、python core_gather.py --fx で取得します。",
+                   COMMODITY: "コモディティは python core_gather.py --commodities で取得します。",
+                   CRYPTO: "暗号通貨の一覧は python core_listup_crypto.py で作り、python core_gather.py --crypto で取得します。",
                    }.get(MARKETS[self.market_var.get()][0], "")
             messagebox.showinfo("fina_screening", f"この市場の銘柄が、銘柄一覧にありません。{how}", parent=self)
             return

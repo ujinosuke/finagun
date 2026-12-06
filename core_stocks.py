@@ -6,6 +6,10 @@ us=True のときは、米国の銘柄一覧(U2612.csv など。core_listup_us.p
 rates=True のときは、金利(日米の国債の利回り。R_US10Y など)の行も足す(「市場・商品区分」は「金利」)。
 スクリーニングは金利を対象にしないので、rates を付けずに読む。
 fx=True のときは、FX の通貨ペアの一覧(F2612.csv など。core_listup_fx.py で生成)の行も足す(「市場・商品区分」は「FX」)。
+commodities=True のときは、コモディティ(C_GC など。決まった表 core_markets.COMMODITIES)の行を足す
+(「市場・商品区分」は「コモディティ」、「33業種区分」は分類(貴金属など))。"gc"・"gc=f"・"金"・"原油" で探せる。
+crypto=True のときは、暗号通貨の一覧(K2612.csv など。core_listup_crypto.py で生成)の行を足す。
+"btc/jpy"・"btcjpy"・"btc-jpy"・"ビットコイン" で探せる。
 FX は "USD/JPY"・"USDJPY" のどちらの形でも、"ドル円"・"ユーロドル" のような日本での呼び方でも探せる
 (呼び方が先頭から一致するペアを先に並べる。"ドル円" なら 豪ドル円 などより 米ドル/円 が先)。
 銘柄の検索では、銘柄コードまたは銘柄名の一部で銘柄を探す。
@@ -26,7 +30,10 @@ from dataclasses import dataclass
 import pandas as pd
 
 from core_gather import EXCLUDED_MARKETS, latest_listed_stocks_csv
-from core_markets import FX, RATE_MARKET, RATES, US, display_code, fx_aliases, is_fx
+from core_markets import (
+    COMMODITIES, COMMODITY_MARKET, CRYPTO, FX, RATE_MARKET, RATES, US, display_code, fx_aliases, is_commodity, is_crypto,
+    is_fx, yahoo_ticker,
+)
 
 MAX_CANDIDATES = 50  # 検索で返す銘柄の最大の数
 
@@ -53,11 +60,20 @@ def _rate_rows() -> pd.DataFrame:
                          for code, name in RATES.items()])
 
 
-def load_listed(us: bool = False, rates: bool = False, fx: bool = False) -> pd.DataFrame:
+def _commodity_rows() -> pd.DataFrame:
+    """コモディティのキーを、銘柄一覧と同じ列の行にする(「33業種区分」は分類)。"""
+    return pd.DataFrame([{"コード": code, "銘柄名": name, "市場・商品区分": COMMODITY_MARKET, "33業種区分": group}
+                         for code, (name, _, _, group) in COMMODITIES.items()])
+
+
+def load_listed(us: bool = False, rates: bool = False, fx: bool = False, commodities: bool = False,
+                crypto: bool = False) -> pd.DataFrame:
     """最新の銘柄一覧を読み込む(コードが行の名前。core_gather.py が取得しない市場は除く)。
 
     us=True なら、米国の銘柄一覧も後ろに足す(東証の銘柄の後に、U_AAPL などの行が並ぶ)。
-    rates=True なら、金利(R_US10Y など)の行も足す。fx=True なら、FX のペア(F_USDJPY など)の行を最後に足す。
+    rates=True なら、金利(R_US10Y など)の行も足す。fx=True なら、FX のペア(F_USDJPY など)の行を後ろに足す。
+    commodities=True ならコモディティ(C_GC など)の行を先頭に(金利の次に)、crypto=True なら暗号通貨(K_BTCJPY など)の
+    行を後ろに足す。
     """
     listed = pd.read_csv(latest_listed_stocks_csv(), dtype=str, encoding="utf-8-sig")
     listed = listed[~listed["市場・商品区分"].isin(EXCLUDED_MARKETS)].dropna(subset=["コード"])
@@ -69,20 +85,29 @@ def load_listed(us: bool = False, rates: bool = False, fx: bool = False) -> pd.D
         fx_listed = _read_listed(FX)
         if fx_listed is not None:
             listed = pd.concat([listed, fx_listed.dropna(subset=["コード"])], ignore_index=True)
+    if crypto:
+        crypto_listed = _read_listed(CRYPTO)
+        if crypto_listed is not None:
+            listed = pd.concat([listed, crypto_listed.dropna(subset=["コード"])], ignore_index=True)
+    if commodities:  # コモディティも数が少ないので先頭に置く(「原油」「金」で探したとき、同じ順位の ETF より先に出す)
+        listed = pd.concat([_commodity_rows(), listed], ignore_index=True)
     if rates:  # 金利は数が少ないので先頭に置く(「10年」などで探したとき、同じ順位の ETF より先に出す)
         listed = pd.concat([_rate_rows(), listed], ignore_index=True)
     return listed.set_index("コード")
 
 
 def load_stock_names() -> dict[str, str]:
-    """最新の銘柄一覧(東証・米国・FX)と金利から、コード -> 銘柄名 の辞書を作る。銘柄一覧がなければ金利だけ。"""
-    names = dict(RATES)
+    """最新の銘柄一覧(東証・米国・FX・暗号通貨)と金利・コモディティから、コード -> 銘柄名 の辞書を作る。
+
+    銘柄一覧がなければ金利・コモディティだけ。
+    """
+    names = dict(RATES) | {code: name for code, (name, _, _, _) in COMMODITIES.items()}
     try:
         listed = pd.read_csv(latest_listed_stocks_csv(), dtype=str, encoding="utf-8-sig")
         names.update(zip(listed["コード"], listed["銘柄名"]))
     except FileNotFoundError:
         pass
-    for other in (_read_listed(US), _read_listed(FX)):
+    for other in (_read_listed(US), _read_listed(FX), _read_listed(CRYPTO)):
         if other is not None:
             names.update(zip(other["コード"], other["銘柄名"]))
     return names
@@ -120,7 +145,11 @@ def stock_index(listed: pd.DataFrame) -> list[Stock]:
 def _code_key(code: str) -> str:
     """検索用にそろえたコード。"""
     key = normalize(display_code(code))
-    return f"{key} {key.replace('/', '')}" if is_fx(code) else key
+    if is_fx(code) or is_crypto(code):  # "usd/jpy usdjpy"、暗号通貨は Yahoo の形 "btc-jpy" も
+        return " ".join([key, key.replace("/", "")] + ([normalize(yahoo_ticker(code))] if is_crypto(code) else []))
+    if is_commodity(code):  # "gc gc=f"
+        return f"{key} {normalize(yahoo_ticker(code))}"
+    return key
 
 
 def search_stocks(index: list[Stock], query: str, limit: int = MAX_CANDIDATES) -> list[Stock]:

@@ -5,12 +5,18 @@ ToreCan の銘柄キーは、市場をプレフィックスで見分ける。
     米国    "U_AAPL"・"U_BRK-B"・"U_GSPC"(U_ + ティッカー)   株価 CSV は stock_database/U_AAPL.csv
     金利    "R_US10Y"・"R_JP10Y"(R_ + 国 + 年限)             CSV は stock_database/R_US10Y.csv
     FX      "F_USDJPY"(F_ + 基軸通貨 + 決済通貨)              CSV は stock_database/F_USDJPY.csv
+    商品    "C_GC"(C_ + 先物の語幹)                           CSV は stock_database/C_GC.csv
+    暗号    "K_BTCJPY"(K_ + コイン + 通貨)                    CSV は stock_database/K_BTCJPY.csv
 米国のキーは株価 CSV の名前(stem)と同じ。指数は ^ を除いた形(U_GSPC = ^GSPC)で、
 正式なティッカーとの対応は US_INDICES(と米国の銘柄一覧 U2612.csv の「ティッカー」の列)に持つ。
 金利(国債の利回り)は「金利」のカテゴリ(Market.kind == "rate")。Close に利回り(%)を入れる。
 米国債は yfinance の金利指数(^TNX など)、日本国債は財務省の国債金利情報の CSV から取る(core_rates.py)。
 FX(外国為替。Market.kind == "fx")は yfinance の USDJPY=X の形で取る。日付はロンドンの日付(Yahoo の FX の日足の区切り)。
 ペアの一覧(マスタ)は listed_stocks/F2612.csv(core_listup_fx.py で作る)。出来高はない(0)。
+コモディティ(Market.kind == "commodity")は yfinance の GC=F の形(主要な先物の継続価格。限月の乗り換えの調整はしない)。
+一覧は決まった表 COMMODITIES(金利と同じく、一覧のファイルは作らない)。値の単位は先物ごとに違う(穀物などはセント建て)。
+暗号通貨(Market.kind == "crypto")は yfinance の BTC-JPY の形。日付は UTC の日付で、週末も取引する。
+組み合わせの一覧(マスタ)は listed_stocks/K2612.csv(core_listup_crypto.py で作る)。出来高は単位が株と違うので出さない。
 今後ほかの市場を足すときも、プレフィックスを決めて MARKETS に足す。
 
 使い方(他のプログラムから):
@@ -24,8 +30,11 @@ FX(外国為替。Market.kind == "fx")は yfinance の USDJPY=X の形で取る�
     format_change("R_US10Y", 5.022, 5.076)  # "-5.4bp"(金利は変化幅。株価は騰落率)
     display_code("F_USDJPY")  # "USD/JPY"
     format_price("F_EURUSD", 1.081315)  # "1.08132"(円絡みは小数 3 桁、それ以外は 5 桁)
+    display_code("C_GC"), display_code("K_BTCJPY")  # "GC"、"BTC/JPY"
+    format_price("K_XRPUSD", 0.7757)  # "0.775700"(暗号通貨は有効数字 6 桁)
 """
 
+import math
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
@@ -80,32 +89,81 @@ FX_NICKNAMES = {
     "CNY": ("人民元",), "JPY": ("円",),
 }
 
+COMMODITY_PREFIX = "C_"
+COMMODITY_MARKET = "コモディティ"  # コモディティの行の「市場・商品区分」(検索の一覧に足す行。core_stocks.load_listed)
+# コモディティ(キー -> (名前、値の単位、表示の小数の桁、分類))。桁は各先物の呼び値(最小の値動き)に合わせる
+COMMODITIES = {
+    "C_GC": ("金", "ドル/トロイオンス", 1, "貴金属"),
+    "C_SI": ("銀", "ドル/トロイオンス", 3, "貴金属"),
+    "C_HG": ("銅", "ドル/ポンド", 4, "貴金属"),
+    "C_PL": ("プラチナ", "ドル/トロイオンス", 1, "貴金属"),
+    "C_PA": ("パラジウム", "ドル/トロイオンス", 1, "貴金属"),
+    "C_CL": ("WTI原油", "ドル/バレル", 2, "エネルギー"),
+    "C_BZ": ("ブレント原油", "ドル/バレル", 2, "エネルギー"),
+    "C_NG": ("天然ガス", "ドル/百万BTU", 3, "エネルギー"),
+    "C_RB": ("ガソリン", "ドル/ガロン", 4, "エネルギー"),
+    "C_HO": ("暖房油", "ドル/ガロン", 4, "エネルギー"),
+    "C_ZC": ("コーン", "セント/ブッシェル", 2, "農産物"),
+    "C_ZS": ("大豆", "セント/ブッシェル", 2, "農産物"),
+    "C_ZW": ("小麦", "セント/ブッシェル", 2, "農産物"),
+    "C_KC": ("コーヒー", "セント/ポンド", 2, "農産物"),
+    "C_SB": ("砂糖", "セント/ポンド", 2, "農産物"),
+    "C_CC": ("ココア", "ドル/トン", 0, "農産物"),
+    "C_CT": ("綿花", "セント/ポンド", 2, "農産物"),
+    "C_LE": ("生牛", "セント/ポンド", 3, "畜産"),
+    "C_HE": ("赤身豚", "セント/ポンド", 3, "畜産"),
+}
+
+CRYPTO_PREFIX = "K_"
+CRYPTO_MARKET = "暗号通貨"  # 暗号通貨の行の「市場・商品区分」(組み合わせの一覧 K2612.csv)
+# 対象のコイン(コード -> 名前)と、値の通貨
+CRYPTO_COINS = {
+    "BTC": "ビットコイン", "ETH": "イーサリアム", "XRP": "エックスアールピー", "SOL": "ソラナ", "DOGE": "ドージコイン",
+    "ADA": "カルダノ", "LTC": "ライトコイン", "BCH": "ビットコインキャッシュ", "LINK": "チェーンリンク",
+    "XLM": "ステラルーメン", "DOT": "ポルカドット", "AVAX": "アバランチ", "NEAR": "ニア", "ATOM": "コスモス",
+    "ETC": "イーサリアムクラシック",
+}
+CRYPTO_QUOTES = ("USD", "JPY")
+CRYPTO_SIGNIFICANT = 6  # 暗号通貨の価格の表示の有効数字(BTC/JPY 7,489,680、XRP/USD 0.775700)
+
 
 @dataclass(frozen=True)
 class Market:
     """市場の決まり。"""
-    key: str            # "jp"・"us"・"rate_us"・"rate_jp"・"fx"
+    key: str            # "jp"・"us"・"rate_us"・"rate_jp"・"fx"・"commodity"・"crypto"
     name: str           # 画面に出す名前
     prefix: str         # 銘柄キーのプレフィックス(東証はなし)
-    listed_letter: str  # 銘柄一覧の CSV の頭文字(T2611.csv・U2612.csv・F2612.csv。金利は一覧がないので空)
+    listed_letter: str  # 銘柄一覧の CSV の頭文字(T2611.csv・U2612.csv・F2612.csv・K2612.csv。金利・コモディティは一覧がないので空)
     currency: str       # 通貨("JPY"・"USD"。金利・FX は空。FX の値の通貨はペアの決済通貨)
     timezone: ZoneInfo  # 取引所の時間帯(日足の日付と、当日の足が確定したかの判定に使う)
     ready_hour: int     # 取引所の時刻でこの時より前は、当日の足が未確定とみなして保存しない(24 なら当日の足は保存しない)
-    kind: str = "stock"  # "stock"(株価。ローソク足)・"rate"(金利。折れ線、単位は %)・"fx"(為替。ローソク足、出来高なし)
+    kind: str = "stock"  # "stock"(株価)・"rate"(金利。折れ線、単位は %)・"fx"(為替)・"commodity"(商品先物)・"crypto"(暗号通貨)
     lag_days: int = 0   # 公表が遅れる営業日数(データが最新かの判定で、その分だけ前の日まであればよい)
+    weekends: bool = False  # 週末も取引する(暗号通貨)。データが最新かの判定で週末を飛ばさない
+    volume: bool = True     # 出来高を出すか(チャート・サムネイルの出来高の段。金利・FX・暗号通貨は出さない)
+    start: str | None = None  # 取得の開始日(None は core_gather.START_DATE = 2016-01-01)
+    bars_per_year: int = 250  # 1 年の足の数(銘柄比較のボラティリティの年率換算。暗号通貨は 365)
 
 
 JP = Market("jp", "東証", "", "T", "JPY", ZoneInfo("Asia/Tokyo"), 16)
 # 米国は 16 時(東部時間)に引ける。少し余裕をみて 17 時から当日の足を保存する
 US = Market("us", "米国", US_PREFIX, "U", "USD", ZoneInfo("America/New_York"), 17)
 # 米国債の利回り(yfinance)。米国株と同じ時刻で判定する
-RATE_US = Market("rate_us", "米国金利", "R_US", "", "", ZoneInfo("America/New_York"), 17, kind="rate")
+RATE_US = Market("rate_us", "米国金利", "R_US", "", "", ZoneInfo("America/New_York"), 17, kind="rate", volume=False)
 # 日本国債の利回り(財務省)。公表は翌営業日になることが多いので、1 営業日の遅れを見込む
-RATE_JP = Market("rate_jp", "日本金利", "R_JP", "", "", ZoneInfo("Asia/Tokyo"), 18, kind="rate", lag_days=1)
+RATE_JP = Market("rate_jp", "日本金利", "R_JP", "", "", ZoneInfo("Asia/Tokyo"), 18, kind="rate", lag_days=1,
+                 volume=False)
 # FX。Yahoo の FX の日足はロンドンの日付で区切る(月曜〜金曜。週末の足はない)。その日が終わるまで(日付が変わるまで)は
 # 未確定とみなすので、ready_hour は 24(当日の足は保存しない。データが最新かは前の平日まであればよい)
-FX = Market("fx", "FX", FX_PREFIX, "F", "", ZoneInfo("Europe/London"), 24, kind="fx")
-MARKETS = (JP, US, RATE_US, RATE_JP, FX)
+FX = Market("fx", "FX", FX_PREFIX, "F", "", ZoneInfo("Europe/London"), 24, kind="fx", volume=False)
+# コモディティ(CME などの先物)。米国株と同じく、東部時間の 17 時から当日の足を保存する。週末の足はない
+COMMODITY = Market("commodity", "コモディティ", COMMODITY_PREFIX, "", "USD", ZoneInfo("America/New_York"), 17,
+                   kind="commodity")
+# 暗号通貨。24 時間 365 日取引で、日足は UTC の日付で区切る(日本時間の 9 時に日が変わる)。UTC の当日の足は保存しない。
+# 始まりはコインごとに違う(BTC は 2014 年)ので、ある分だけ取る
+CRYPTO = Market("crypto", "暗号通貨", CRYPTO_PREFIX, "K", "", ZoneInfo("UTC"), 24, kind="crypto",
+                weekends=True, volume=False, start="2010-01-01", bars_per_year=365)
+MARKETS = (JP, US, RATE_US, RATE_JP, FX, COMMODITY, CRYPTO)
 RATE_MARKETS = (RATE_US, RATE_JP)
 
 
@@ -117,6 +175,10 @@ def market_of(code: str) -> Market:
         return RATE_JP
     if code.startswith(FX_PREFIX):
         return FX
+    if code.startswith(COMMODITY_PREFIX):
+        return COMMODITY
+    if code.startswith(CRYPTO_PREFIX):
+        return CRYPTO
     return US if code.startswith(US_PREFIX) else JP
 
 
@@ -130,9 +192,41 @@ def is_fx(code: str) -> bool:
     return code.startswith(FX_PREFIX)
 
 
+def is_commodity(code: str) -> bool:
+    """コモディティ(商品先物)のキーか。"""
+    return code.startswith(COMMODITY_PREFIX)
+
+
+def is_crypto(code: str) -> bool:
+    """暗号通貨のキーか。"""
+    return code.startswith(CRYPTO_PREFIX)
+
+
 def has_volume(code: str) -> bool:
-    """出来高を出すか。金利と FX には出来高がない(チャート・サムネイルの出来高の段を出さない)。"""
-    return market_of(code).kind == "stock"
+    """出来高を出すか。金利・FX・暗号通貨は出さない(チャート・サムネイルの出来高の段を出さない。Market.volume)。"""
+    return market_of(code).volume
+
+
+def crypto_pair(code: str) -> tuple[str, str]:
+    """暗号通貨のキーを (コイン, 通貨) にする("K_BTCJPY" -> ("BTC", "JPY")。通貨は最後の 3 文字)。"""
+    pair = code[len(CRYPTO_PREFIX):]
+    return pair[:-3], pair[-3:]
+
+
+def crypto_code(coin: str, quote: str) -> str:
+    """(コイン, 通貨) -> 暗号通貨のキー("BTC", "JPY" -> "K_BTCJPY")。"""
+    return f"{CRYPTO_PREFIX}{coin}{quote}"
+
+
+def crypto_name(code: str) -> str:
+    """暗号通貨の名前("K_BTCJPY" -> "ビットコイン/円")。"""
+    coin, quote = crypto_pair(code)
+    return f"{CRYPTO_COINS.get(coin, coin)}/{FX_CURRENCIES.get(quote, quote)}"
+
+
+def commodity_unit(code: str) -> str | None:
+    """コモディティの値の単位("C_ZC" -> "セント/ブッシェル")。コモディティでなければ None。"""
+    return COMMODITIES[code][1] if code in COMMODITIES else None
 
 
 def fx_pair(code: str) -> tuple[str, str]:
@@ -160,11 +254,18 @@ def fx_aliases(code: str) -> list[str]:
     return [b + q for b in base for q in quote]
 
 
-def price_digits(code: str) -> int:
+def price_digits(code: str, value: float | None = None) -> int:
     """値を表示するときの小数の桁数。FX は円絡みのペアが 3 桁(159.123)、それ以外は 5 桁(1.08542)。
 
-    東証は 1 桁、米国(株・指数)は 2 桁、金利は 3 桁。
+    東証は 1 桁、米国(株・指数)は 2 桁、金利は 3 桁。コモディティは先物ごと(COMMODITIES。金 1 桁、銅 4 桁 など)。
+    暗号通貨は値の大きさで決める(有効数字 CRYPTO_SIGNIFICANT 桁、小数は 0〜8 桁。value がなければ 2 桁)。
     """
+    if is_crypto(code):
+        if value is None or not math.isfinite(value) or value == 0:
+            return 2
+        return max(0, min(8, CRYPTO_SIGNIFICANT - 1 - math.floor(math.log10(abs(value)))))
+    if is_commodity(code):
+        return COMMODITIES[code][2] if code in COMMODITIES else 2
     if is_fx(code):
         return 3 if "JPY" in fx_pair(code) else 5
     if is_rate(code):
@@ -179,7 +280,7 @@ def csv_name(code: str) -> str:
 
 def code_of_csv(stem: str) -> str:
     """株価 CSV の名前(拡張子なし)から銘柄キー("T7203" -> "7203"、"U_AAPL" -> "U_AAPL")。"""
-    return stem if stem.startswith((US_PREFIX, RATE_PREFIX, FX_PREFIX)) else stem[1:]
+    return stem if stem.startswith((US_PREFIX, RATE_PREFIX, FX_PREFIX, COMMODITY_PREFIX, CRYPTO_PREFIX)) else stem[1:]
 
 
 def csv_pattern(market: Market) -> str:
@@ -188,8 +289,8 @@ def csv_pattern(market: Market) -> str:
 
 
 def market_codes(market: Market) -> list[str]:
-    """一覧のファイルを持たない市場(金利)の、決まった銘柄キー。"""
-    return list({RATE_US: US_RATES, RATE_JP: JP_RATES}.get(market, {}))
+    """一覧のファイルを持たない市場(金利・コモディティ)の、決まった銘柄キー。"""
+    return list({RATE_US: US_RATES, RATE_JP: JP_RATES, COMMODITY: COMMODITIES}.get(market, {}))
 
 
 def yahoo_ticker(code: str) -> str:
@@ -207,6 +308,10 @@ def yahoo_ticker(code: str) -> str:
         return US_INDICES[code][0] if code in US_INDICES else code[len(US_PREFIX):]
     if market is FX:
         return f"{code[len(FX_PREFIX):]}=X"
+    if market is COMMODITY:
+        return f"{code[len(COMMODITY_PREFIX):]}=F"
+    if market is CRYPTO:
+        return "-".join(crypto_pair(code))
     return f"{code}.T"
 
 
@@ -228,6 +333,10 @@ def display_code(code: str) -> str:
     "F_USDJPY" -> "USD/JPY")。"""
     if is_fx(code):
         return "/".join(fx_pair(code))
+    if is_crypto(code):
+        return "/".join(crypto_pair(code))
+    if is_commodity(code):
+        return code[len(COMMODITY_PREFIX):]
     if is_rate(code):
         return code[len(RATE_PREFIX):]
     return yahoo_ticker(code) if market_of(code) is US else code
@@ -236,8 +345,9 @@ def display_code(code: str) -> str:
 def format_price(code: str, value: float) -> str:
     """株価の表示。東証は円(1,234.5)、米国株はドル($345.87)、指数はポイント(7,297.07)、金利は %(5.022%)、
     FX はレート(円絡みは小数 3 桁 160.935、それ以外は 5 桁 1.08132)。"""
-    if is_fx(code):
-        return f"{value:,.{price_digits(code)}f}"
+    if is_fx(code) or is_commodity(code) or is_crypto(code):
+        # コモディティは単位が先物ごとに違う(穀物などはセント建て)ので、$ を付けない
+        return f"{value:,.{price_digits(code, value)}f}"
     if is_rate(code):
         return f"{value:.3f}%"
     if market_of(code) is US:
@@ -260,12 +370,20 @@ def parse_code(text: str) -> str:
 
     "7203"・"7203.T" -> "7203"(東証)。"U_AAPL"・"^GSPC" -> 米国のキー。
     英字だけのティッカー(AAPL など)は東証のコード(130A など)と見分けられないので、U_ を付けて入力する。
-    FX は "F_USDJPY"・"USD/JPY"・"USDJPY=X" -> "F_USDJPY"(R_・F_ を付けない "US10Y"・"USDJPY" は
-    core_gather.resolve_code が CSV のあるものを選ぶ)。
+    FX は "F_USDJPY"・"USD/JPY"・"USDJPY=X" -> "F_USDJPY"。
+    コモディティは "C_GC"・"GC=F" -> "C_GC"。暗号通貨は "K_BTCJPY"・"BTC/JPY"・"BTC-JPY" -> "K_BTCJPY"
+    (/・- の前がコインなら暗号通貨。FX の / の判定より先に見る)。
+    R_・F_・C_・K_ を付けない "US10Y"・"USDJPY"・"GC"・"BTCJPY" は、core_gather.resolve_code が CSV のあるものを選ぶ。
     """
     text = text.strip().upper()
-    if text.startswith((RATE_PREFIX, FX_PREFIX)):
+    if text.startswith((RATE_PREFIX, FX_PREFIX, COMMODITY_PREFIX, CRYPTO_PREFIX)):
         return text
+    if text.endswith("=F") and text[:-2].isalpha():
+        return COMMODITY_PREFIX + text[:-2]
+    for separator in ("/", "-"):
+        coin, sep, quote = text.partition(separator)
+        if sep and coin in CRYPTO_COINS and quote in CRYPTO_QUOTES:
+            return crypto_code(coin, quote)
     pair = text.removesuffix("=X").replace("/", "")
     if (text.endswith("=X") or "/" in text) and len(pair) == 6 and pair.isalpha():
         return FX_PREFIX + pair

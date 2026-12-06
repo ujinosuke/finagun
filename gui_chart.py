@@ -69,7 +69,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from gui_theme import ACCENT, apply_theme
 from core_gather import csv_path_for, load_saved, resolve_code
-from core_markets import display_code, format_change, has_volume, is_fx, is_rate, price_digits
+from core_markets import display_code, format_change, has_volume, is_commodity, is_crypto, is_fx, is_rate, price_digits
 from core_chartstore import chart_mtime, delete_chart, load_chart, save_chart
 from core_settings import app_title, load_settings, market_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
@@ -239,6 +239,10 @@ class TradeMark:
     stop_loss: float | None = None
 
 
+# 価格の縦軸を 100 万単位(12.5M)で出す価格の大きさ(BTC/JPY など)
+BIG_PRICE = 1e6
+
+
 class ChartFrame(ttk.Frame):
     """ローソク足チャートと操作用ツールバーをまとめた部品。"""
 
@@ -296,7 +300,7 @@ class ChartFrame(ttk.Frame):
         # 銘柄コードまたは銘柄名の一部で探す。銘柄一覧にないコード(上場廃止など)も、そのまま入力して表示できる
         if self.searchable:
             try:
-                index = stock_index(load_listed(us=True, rates=True, fx=True))  # 米国株・米国指数・金利・FX も探せる
+                index = stock_index(load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True))  # 米国株・指数・金利・FX・コモディティ・暗号通貨も探せる
             except FileNotFoundError:  # 銘柄一覧がなくても、コードの入力で表示できるようにする
                 index = []
             self.search = StockSearchBox(
@@ -449,6 +453,9 @@ class ChartFrame(ttk.Frame):
         bottom.xaxis.set_major_formatter(FuncFormatter(self._format_date))
         if self.rate_mode:  # 金利の縦軸は %
             self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}%"))
+        elif self.daily is not None and self.daily["High"].max() >= BIG_PRICE:
+            # BTC/JPY(数百万円)のように大きい値は、軸の外の「1e7」の表記にせず、100 万単位(12.5M)で出す
+            self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
         if self.ax_vol:
             self.ax_vol.yaxis.set_major_locator(MaxNLocator(nbins=3))
             # 出来高のない指数(^VIX など)は目盛りが 1 未満になるので、その目盛りは出さない
@@ -552,6 +559,11 @@ class ChartFrame(ttk.Frame):
     def rate_mode(self) -> bool:
         """金利(国債の利回り)を表示しているか。ローソク足ではなく終値(利回り)の折れ線で描く。"""
         return self.code is not None and is_rate(self.code)
+
+    @property
+    def _own_digits(self) -> bool:
+        """価格の桁を市場の決まり(core_markets.price_digits)で出すか(FX・コモディティ・暗号通貨)。"""
+        return self.code is not None and (is_fx(self.code) or is_commodity(self.code) or is_crypto(self.code))
 
     def _draw_candles(self):
         for artist in self.candle_artists:
@@ -973,19 +985,22 @@ class ChartFrame(ttk.Frame):
         if self.rate_mode:  # 金利は利回り(%)と、前の足からの変化幅(bp)
             change = format_change(self.code, bar["Close"], self.bars["Close"].iloc[i - 1]) if i else ""
             text = f"{self.bars.index[i]:%Y-%m-%d}   利回り {bar['Close']:.3f}%   {change}".rstrip()
-        elif is_fx(self.code):  # FX はレートの桁(円絡み 3 桁、それ以外 5 桁)で、出来高は出さない
-            d = price_digits(self.code)
+        elif self._own_digits:
+            # FX・コモディティ・暗号通貨は、その値の桁(core_markets.price_digits)と前の足からの騰落率。
+            # 出来高はコモディティだけ出す(FX・暗号通貨は出さない)
+            d = price_digits(self.code, bar["Close"])
             change = format_change(self.code, bar["Close"], self.bars["Close"].iloc[i - 1]) if i else ""
+            volume = f"   出来高 {int(bar['Volume']):,}" if has_volume(self.code) else ""
             text = (
                 f"{self.bars.index[i]:%Y-%m-%d}   始 {bar['Open']:,.{d}f}   高 {bar['High']:,.{d}f}   "
-                f"安 {bar['Low']:,.{d}f}   終 {bar['Close']:,.{d}f}   {change}"
+                f"安 {bar['Low']:,.{d}f}   終 {bar['Close']:,.{d}f}{volume}   {change}"
             ).rstrip()
         else:
             text = (
                 f"{self.bars.index[i]:%Y-%m-%d}   始 {bar['Open']:,.1f}   高 {bar['High']:,.1f}   "
                 f"安 {bar['Low']:,.1f}   終 {bar['Close']:,.1f}   出来高 {int(bar['Volume']):,}"
             )
-        digits = price_digits(self.code) if is_fx(self.code) else 1  # インジケーターの値の桁
+        digits = price_digits(self.code, bar["Close"]) if self._own_digits else 1  # インジケーターの値の桁
         if self.indicator_values is not None:
             for column, value in self.indicator_values.iloc[i].items():
                 if not pd.isna(value):
@@ -999,7 +1014,7 @@ class ChartFrame(ttk.Frame):
         if self.oscillator_values is not None:
             for column, value in self.oscillator_values.iloc[i].items():
                 if not pd.isna(value):
-                    if is_fx(self.code) and abs(value) < 1:  # FX の ATR など、値が小さいものはレートの桁で出す
+                    if self._own_digits and abs(value) < 1:  # FX の ATR など、値が小さいものは価格の桁で出す
                         text += f"   {column} {value:.{digits}f}"
                     else:
                         text += f"   {column} {value:,.2f}" if abs(value) < 100 else f"   {column} {value:,.1f}"
