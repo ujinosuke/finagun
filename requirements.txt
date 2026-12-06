@@ -5,6 +5,8 @@ pandas>=3.0.6
 openpyxl>=3.1.5
 # スクリーニングのサムネイル一覧の画像の表示(matplotlib と一緒に入る)
 pillow>=12.2.0
+# AI 用の MCP サーバー(core_mcp_server.py)。2.x では FastMCP が MCPServer に改名されている
+mcp>=2.3.0
 
 # 旧形式の .xls を読み込む場合のみ必要
 # xlrd
