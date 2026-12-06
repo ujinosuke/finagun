@@ -25,9 +25,11 @@ import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
+import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
 from core_gather import STOCK_DATABASE_DIR, csv_path_for, data_status, latest_listed_stocks_csv, load_saved
+from core_markets import US, market_of, parse_code
 from core_settings import __version__
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
 
@@ -35,6 +37,7 @@ HISTORY_DEFAULT = 30   # get_price_history の既定の営業日数
 HISTORY_MAX = 120      # get_price_history の上限の営業日数
 SEARCH_MAX = 20        # search_stock で返す銘柄の最大の数
 CODE_PATTERN = re.compile(r"[0-9A-Z]{4,5}")  # 銘柄コード(7716、130A など)
+US_CODE_PATTERN = re.compile(r"U_[A-Z][A-Z0-9\-]{0,9}")  # 米国の銘柄キー(U_AAPL、U_BRK-B、U_GSPC など)
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("torecan.mcp")
@@ -71,8 +74,16 @@ def tool_guard(func: Callable) -> Callable:
 
 
 def normalize_code(code: str) -> str:
-    """入力された銘柄コードをそろえる(全角→半角、小文字→大文字、"7716.T" や "T7716" の形も受け付ける)。"""
+    """入力された銘柄コードをそろえる(全角→半角、小文字→大文字、"7716.T" や "T7716" の形も受け付ける)。
+
+    米国株・米国指数は "U_AAPL"・"U_BRK-B"・"^GSPC" の形で受け付ける(core_markets.py の銘柄キーにする)。
+    """
     text = unicodedata.normalize("NFKC", str(code)).strip().upper()
+    if text.startswith(("U_", "^")):
+        key = parse_code(text)
+        if not US_CODE_PATTERN.fullmatch(key):
+            raise ToolFailure(f"米国の銘柄の形が正しくありません: {code!r}(例: U_AAPL、U_BRK-B、^GSPC)")
+        return key
     text = text.removesuffix(".T")
     if len(text) == 5 and text.startswith("T") and CODE_PATTERN.fullmatch(text[1:]):
         text = text[1:]
@@ -87,9 +98,18 @@ def _names(listed_csv: Path) -> dict[str, str]:
     return load_stock_names()
 
 
+@functools.lru_cache(maxsize=1)
+def _us_names(listed_csv: Path) -> dict[str, str]:
+    """米国の銘柄キー -> 銘柄名(米国の銘柄一覧の CSV ごとに 1 回だけ読む)。"""
+    listed = pd.read_csv(listed_csv, dtype=str, encoding="utf-8-sig")
+    return dict(zip(listed["コード"], listed["銘柄名"]))
+
+
 def stock_name(code: str) -> str | None:
     """銘柄名。銘柄一覧がない、または載っていなければ None。"""
     try:
+        if market_of(code) is US:
+            return _us_names(latest_listed_stocks_csv(US)).get(code)
         return _names(latest_listed_stocks_csv()).get(code)
     except FileNotFoundError:
         return None

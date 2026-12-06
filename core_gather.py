@@ -10,9 +10,15 @@ listed_stocks フォルダの最新の銘柄一覧 CSV(例: T2610.csv)に載っ�
 ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具合の通知と中止ができる)。
 同じ CSV に 2 か所から書き込まないよう、実行中はルートに gather.lock を置き、同時には実行しない。
 
+米国株・米国指数(core_markets.py)も同じ流れで取得する。銘柄キーは U_AAPL・U_GSPC の形で、
+保存先は stock_database/U_AAPL.csv。対象は米国の銘柄一覧(U2612.csv など。core_listup_us.py で作る)。
+当日の足が確定したかは、市場ごとの時刻(東証は日本時間、米国は東部時間)で判定する。
+
 使い方:
-    python core_gather.py              # 銘柄一覧の全銘柄を取得・更新
+    python core_gather.py              # 東証の銘柄一覧の全銘柄を取得・更新
+    python core_gather.py --us         # 米国の銘柄一覧の全銘柄(S&P 500・Nasdaq-100・主な指数)を取得・更新
     python core_gather.py 7203 6758    # 指定した銘柄だけを取得・更新
+    python core_gather.py U_AAPL ^GSPC # 米国の銘柄は U_ + ティッカー、指数は ^ 付きでも指定できる
 """
 
 import logging
@@ -24,7 +30,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
@@ -34,6 +39,7 @@ try:  # 古い yfinance(0.2 系)は、取得できなかった銘柄のエラー
 except ImportError:
     yf_shared = None
 
+from core_markets import JP, US, Market, code_of_csv, csv_name, csv_pattern, market_of, parse_code, yahoo_ticker
 from core_settings import APP_DIR, acquire_lock, data_root, release_lock
 
 # BASE_DIR は保存ファイル(asset.json など)を置くプログラムのフォルダ。
@@ -45,9 +51,9 @@ STOCK_DATABASE_DIR = data_root() / "stock_database"
 START_DATE = "2016-01-01"
 COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
-JST = ZoneInfo("Asia/Tokyo")
-# この時刻(日本時間)より前は、当日の足が未確定とみなして保存しない
-MARKET_DATA_READY_HOUR = 16
+JST = JP.timezone
+# この時刻(日本時間)より前は、当日の足が未確定とみなして保存しない(市場ごとの値は core_markets.py)
+MARKET_DATA_READY_HOUR = JP.ready_hour
 # 1 回にまとめて問い合わせる銘柄数
 BATCH_SIZE = 100
 # Yahoo への連続アクセスを避けるための、まとめた問い合わせの間の待ち時間(秒)
@@ -107,14 +113,12 @@ _yf_logger.propagate = False
 _yf_logger.addHandler(_yf_errors)
 
 
-def latest_listed_stocks_csv() -> Path:
-    """listed_stocks フォルダで一番新しい年月の銘柄一覧 CSV を返す(T2610.csv など)。"""
-    csv_files = sorted(LISTED_STOCKS_DIR.glob("T[0-9][0-9][0-9][0-9].csv"))
+def latest_listed_stocks_csv(market: Market = JP) -> Path:
+    """listed_stocks フォルダで一番新しい年月の銘柄一覧 CSV を返す(東証は T2610.csv、米国は U2612.csv など)。"""
+    csv_files = sorted(LISTED_STOCKS_DIR.glob(f"{market.listed_letter}[0-9][0-9][0-9][0-9].csv"))
     if not csv_files:
-        raise FileNotFoundError(
-            f"銘柄一覧の CSV がありません: {LISTED_STOCKS_DIR}"
-            "(JPX の data_j.xlsx を置いてください)"
-        )
+        how = "python core_listup_us.py を実行してください" if market is US else "JPX の data_j.xlsx を置いてください"
+        raise FileNotFoundError(f"{market.name}の銘柄一覧の CSV がありません: {LISTED_STOCKS_DIR}({how})")
     return csv_files[-1]
 
 
@@ -126,7 +130,8 @@ def listed_codes(listed_csv: Path) -> list[str]:
 
 
 def csv_path_for(code: str) -> Path:
-    return STOCK_DATABASE_DIR / f"T{code}.csv"
+    """銘柄の株価 CSV("7203" -> T7203.csv、"U_AAPL" -> U_AAPL.csv)。"""
+    return STOCK_DATABASE_DIR / csv_name(code)
 
 
 def load_saved(csv_path: Path) -> pd.DataFrame | None:
@@ -152,8 +157,12 @@ def load_last_row(csv_path: Path) -> pd.Series | None:
     return pd.Series(values, index=COLUMNS, name=pd.Timestamp(fields[0]))
 
 
-def clean(raw: pd.DataFrame) -> pd.DataFrame:
-    """yfinance から受け取った 1 銘柄分のデータを、保存する形に整える。"""
+def clean(raw: pd.DataFrame, market: Market = JP) -> pd.DataFrame:
+    """yfinance から受け取った 1 銘柄分のデータを、保存する形に整える。
+
+    日付は取引所の時間帯の日付(yfinance が取引所の時間帯で返すので、時間帯を外すだけ)。
+    指数は出来高がない(NaN・0)ことがあるので、0 として保存する。
+    """
     df = raw[COLUMNS].dropna(subset=["Close"]).copy()
     if df.index.tz is not None:
         df.index = df.index.tz_localize(None)
@@ -163,9 +172,9 @@ def clean(raw: pd.DataFrame) -> pd.DataFrame:
     df[PRICE_COLUMNS] = df[PRICE_COLUMNS].round(4)
     df["Volume"] = df["Volume"].fillna(0).astype("int64")
 
-    # 取引時間中や引け直後は当日の足が未確定なので除く
-    now = datetime.now(JST)
-    if now.hour < MARKET_DATA_READY_HOUR:
+    # 取引時間中や引け直後は当日の足が未確定なので除く(取引所の時刻で判定する)
+    now = datetime.now(market.timezone)
+    if now.hour < market.ready_hour:
         df = df[df.index.date < now.date()]
     return df
 
@@ -185,7 +194,7 @@ def download(codes: list[str], start: str) -> tuple[dict[str, pd.DataFrame], dic
     auto_adjust=False にして、配当で過去の値が変わらない株価を使う
     (株式分割は Yahoo 側で過去分も調整される)。
     """
-    tickers = [f"{code}.T" for code in codes]
+    tickers = [yahoo_ticker(code) for code in codes]
     _yf_errors.messages.clear()
     raw = yf.download(
         tickers, start=start, auto_adjust=False, actions=False,
@@ -198,7 +207,7 @@ def download(codes: list[str], start: str) -> tuple[dict[str, pd.DataFrame], dic
     reasons = {code: short_reason(errors[ticker]) for code, ticker in zip(codes, tickers) if ticker in errors}
     available = set(raw.columns.get_level_values(0)) if not raw.empty else set()
     frames = {
-        code: clean(raw[ticker]) if ticker in available else pd.DataFrame(columns=COLUMNS)
+        code: clean(raw[ticker], market_of(code)) if ticker in available else pd.DataFrame(columns=COLUMNS)
         for code, ticker in zip(codes, tickers)
     }
     return frames, reasons
@@ -366,13 +375,13 @@ class DataStatus:
         return self.latest is not None and self.latest >= self.expected
 
 
-def expected_last_day(now: datetime | None = None) -> str:
-    """データがそろっているはずの最終日。日本時間で MARKET_DATA_READY_HOUR 時より前なら前の平日まで。
+def expected_last_day(now: datetime | None = None, market: Market = JP) -> str:
+    """データがそろっているはずの最終日。取引所の時刻で ready_hour 時より前なら前の平日まで。
 
     祝日は考えない(祝日の翌日などは「更新が必要」と出ることがあるが、更新しても「更新分なし」になるだけ)。
     """
-    now = now or datetime.now(JST)
-    day = now.date() - timedelta(days=1 if now.hour < MARKET_DATA_READY_HOUR else 0)
+    now = (now or datetime.now(market.timezone)).astimezone(market.timezone)
+    day = now.date() - timedelta(days=1 if now.hour < market.ready_hour else 0)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     return day.isoformat()
@@ -386,9 +395,9 @@ def listed_month(name: str) -> tuple[int, int] | None:
         return None
 
 
-def data_status(now: datetime | None = None) -> DataStatus:
-    """株価データの最終日・銘柄数と、銘柄一覧の状態を調べる(各 CSV の末尾だけを読む。数秒かかる)。"""
-    paths = sorted(STOCK_DATABASE_DIR.glob("T*.csv")) if STOCK_DATABASE_DIR.is_dir() else []
+def data_status(now: datetime | None = None, market: Market = JP) -> DataStatus:
+    """株価データの最終日・銘柄数と、銘柄一覧の状態を、市場ごとに調べる(各 CSV の末尾だけを読む。数秒かかる)。"""
+    paths = sorted(STOCK_DATABASE_DIR.glob(csv_pattern(market))) if STOCK_DATABASE_DIR.is_dir() else []
     last_days = Counter()
     for path in paths:
         try:
@@ -400,20 +409,25 @@ def data_status(now: datetime | None = None) -> DataStatus:
     latest = max(dated, key=lambda day: (dated[day], day)) if dated else None
     behind = sum(n for day, n in last_days.items() if latest is None or day < latest)
     try:
-        listed_csv = latest_listed_stocks_csv()
-        saved = {p.stem[1:] for p in paths}
+        listed_csv = latest_listed_stocks_csv(market)
+        saved = {code_of_csv(p.stem) for p in paths}
         missing = sum(1 for code in listed_codes(listed_csv) if code not in saved)
         name = listed_csv.stem
     except (FileNotFoundError, OSError, KeyError):
         name, missing = None, 0
-    return DataStatus(len(paths), latest, behind, expected_last_day(now), name, missing)
+    return DataStatus(len(paths), latest, behind, expected_last_day(now, market), name, missing)
 
 
 def main() -> int:
     STOCK_DATABASE_DIR.mkdir(exist_ok=True)
 
-    if len(sys.argv) > 1:
-        codes = [code.upper().removesuffix(".T") for code in sys.argv[1:]]
+    args = sys.argv[1:]
+    if args and args != ["--us"]:
+        codes = [parse_code(code) for code in args]
+    elif args == ["--us"]:
+        listed_csv = latest_listed_stocks_csv(US)
+        codes = listed_codes(listed_csv)
+        print(f"{listed_csv.name} に載っている {len(codes)} 銘柄(米国)を取得します")
     else:
         # listed_stocks に新しい月の data_j.xlsx が置かれていれば、先に銘柄一覧の CSV を作る
         import core_listup_stocks
@@ -434,7 +448,7 @@ def main() -> int:
     # 結果: 銘柄数が少なければ 1 銘柄ずつ、多ければ種類ごとの件数を表示する
     if len(codes) <= 20:
         for code in codes:
-            print(f"{code}.T: {gatherer.results[code]}")
+            print(f"{yahoo_ticker(code)}: {gatherer.results[code]}")
     counts = defaultdict(int)
     for message in gatherer.results.values():
         counts[message.split("]")[0] + "]"] += 1

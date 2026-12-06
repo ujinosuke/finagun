@@ -7,6 +7,9 @@ openpyxl>=3.1.5
 pillow>=12.2.0
 # AI 用の MCP サーバー(core_mcp_server.py)。2.x では FastMCP が MCPServer に改名されている
 mcp>=2.3.0
+# 米国の銘柄一覧(core_listup_us.py)の Wikipedia の読み込み
+requests>=2.34.2
+lxml>=6.1.3
 
 # 旧形式の .xls を読み込む場合のみ必要
 # xlrd
