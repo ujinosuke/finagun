@@ -19,9 +19,14 @@
 株価は取得しない。stock_database フォルダの保存済みデータだけを使うので、
 先に core_gather.py で全銘柄の株価を最新にしておくこと。
 
+対象の市場は、東証(プライム・スタンダード・グロース・東証すべて)と米国(米国すべて・S&P 500・Nasdaq-100)から選ぶ。
+米国は米国の銘柄一覧(core_listup_us.py)の構成銘柄で、指数(^GSPC など)は対象にしない。
+条件の判定は日足だけを使うので、東証と同じ条件がそのまま使える。米国の銘柄は、コードをティッカー(AAPL)、
+終値をドル($)で出し、業種には GICS のセクター(Nasdaq-100 だけの銘柄は ICB の業種)を出す。
+
 使い方:
     python fina_screening.py                   # プライムを選んだ状態で起動
-    python fina_screening.py --market グロース  # 市場を選んだ状態で起動(プライム・スタンダード・グロース・すべて)
+    python fina_screening.py --market グロース  # 市場を選んだ状態で起動(MARKETS の名前。「すべて」は東証すべて)
 
 操作:
     スクリーニング  条件を決め、市場を選んで「スクリーニング」ボタン(実行中は「中止」になる)
@@ -64,6 +69,7 @@ import pandas as pd
 
 from core_condition import CONDITIONS
 from core_gather import APP_DIR, csv_path_for, load_saved
+from core_markets import JP, US, US_INDEX_MARKET, display_code, format_price, market_of
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
 from core_stocks import load_listed
 from core_strategies import (
@@ -80,14 +86,31 @@ from gui_menu import bind_tree, popup_stock_menu
 from gui_thumbgrid import MARKS, ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import add_to_watchlist, ask_watchlist_group
 
-# 市場の選択肢(表示名 -> 「市場・商品区分」の先頭の文字)。先頭が最初に選ばれる。
-# 空文字はすべての市場(ETF や REIT も含む。core_gather.py が取得しない市場は除く)
+# 市場の選択肢(表示名 -> (市場, 「市場・商品区分」に含む文字))。先頭が最初に選ばれる。
+# 空文字はその市場のすべて(東証は ETF や REIT も含む。core_gather.py が取得しない市場は除く。
+# 米国は指数を除く構成銘柄)
 MARKETS = {
-    "プライム": "プライム",
-    "スタンダード": "スタンダード",
-    "グロース": "グロース",
-    "すべて": "",
+    "プライム": (JP, "プライム"),
+    "スタンダード": (JP, "スタンダード"),
+    "グロース": (JP, "グロース"),
+    "東証すべて": (JP, ""),
+    "米国すべて": (US, ""),
+    "米国 S&P 500": (US, "S&P 500"),
+    "米国 Nasdaq-100": (US, "Nasdaq-100"),
 }
+MARKET_ALIASES = {"すべて": "東証すべて"}  # 前の版の名前(--market で使える)
+
+
+def market_codes(listed: pd.DataFrame, choice: str) -> list[str]:
+    """市場の選択肢に入る銘柄のコード(銘柄一覧の順)。"""
+    market, keyword = MARKETS[choice]
+    kinds = listed["市場・商品区分"].fillna("")
+    in_market = pd.Series([market_of(code) is market for code in listed.index], index=listed.index)
+    if market is US:
+        chosen = in_market & (kinds != US_INDEX_MARKET) & kinds.str.contains(keyword, regex=False)
+    else:
+        chosen = in_market & kinds.str.startswith(keyword)
+    return listed.index[chosen].tolist()
 # 同時に動かすプロセスの数
 WORKERS = max(1, min((os.cpu_count() or 2) - 1, 8))
 # 1 つのプロセスにまとめて渡す銘柄数。小さいほど進み具合が細かく分かり、中止も早く効く
@@ -213,7 +236,7 @@ class ScreeningFrame(ttk.Frame):
 
     def __init__(self, master):
         super().__init__(master)
-        self.listed = load_listed()
+        self.listed = load_listed(us=True)  # 東証と米国(どちらを対象にするかは市場の欄で選ぶ)
         # 定義で書かれたストラテジーだけ、買い条件をプリセットにできる(コードで書いたストラテジーは除く)
         self.strategies = {name: s for name, s in all_strategies().items() if isinstance(s, RuleStrategy)}
         self.user_presets, problems = load_user_presets()
@@ -301,7 +324,7 @@ class ScreeningFrame(ttk.Frame):
         ttk.Label(bar, text="市場").pack(side="left")
         self.market_var = tk.StringVar(value=next(iter(MARKETS)))
         self.market_box = ttk.Combobox(bar, textvariable=self.market_var, values=list(MARKETS), state="readonly",
-                                       width=11)
+                                       width=14)
         self.market_box.pack(side="left", padx=(4, 8))
         self.run_button = ttk.Button(bar, text="スクリーニング", style="Accent.TButton", command=self._on_run_button)
         self.run_button.pack(side="left")
@@ -480,10 +503,11 @@ class ScreeningFrame(ttk.Frame):
         if not condition_set.signals and not condition_set.filters:
             messagebox.showinfo("fina_screening", "シグナルかフィルターを 1 つ以上足してください。", parent=self)
             return
-        market = self.listed["市場・商品区分"].fillna("")
-        codes = self.listed.index[market.str.startswith(MARKETS[self.market_var.get()])].tolist()
+        codes = market_codes(self.listed, self.market_var.get())
         if not codes:
-            messagebox.showinfo("fina_screening", "この市場の銘柄が、銘柄一覧にありません。", parent=self)
+            how = ("米国の銘柄一覧は python core_listup_us.py で作り、python core_gather.py --us で株価を取得します。"
+                   if MARKETS[self.market_var.get()][0] is US else "")
+            messagebox.showinfo("fina_screening", f"この市場の銘柄が、銘柄一覧にありません。{how}", parent=self)
             return
         self.results, self.total, self.scanned = [], len(codes), condition_set
         # 印とサムネイルは、その回の結果だけのもの。作っている途中のサムネイルも止める
@@ -605,11 +629,11 @@ class ScreeningFrame(ttk.Frame):
             self.shown[j.code] = j
             self.tree.insert("", "end", iid=j.code, values=(
                 *self._mark_values(j.code),
-                j.code,
+                display_code(j.code),
                 self._listed_value(j.code, "銘柄名"),
                 "、".join(s.label for s in j.signals) or "(フィルターのみ)",
                 f"{j.signal_date:%Y-%m-%d}",
-                f"{j.close:,.1f}",
+                format_price(j.code, j.close),  # 東証は円、米国はドル($)
                 "" if math.isnan(j.change) else f"{j.change:+.2f}%",
                 self._listed_value(j.code, "33業種区分"),
             ))
@@ -637,7 +661,7 @@ class ScreeningFrame(ttk.Frame):
     def _thumb_item(self, j: Judgement) -> ThumbItem:
         """サムネイルの格子の 1 銘柄(銘柄名・コード、点灯したシグナルと合図の日)。"""
         signals = "、".join(s.label for s in j.signals) or "(フィルターのみ)"
-        return ThumbItem(j.code, f"{self._listed_value(j.code, '銘柄名')}({j.code})",
+        return ThumbItem(j.code, f"{self._listed_value(j.code, '銘柄名')}({display_code(j.code)})",
                          f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}")
 
     def _mark_values(self, code: str) -> tuple[str, str, str]:
@@ -870,6 +894,7 @@ def main() -> int:
     # 引数の市場を選んだ状態で起動する(python fina_screening.py --market グロース)
     if "--market" in sys.argv[1:-1]:
         market = sys.argv[sys.argv.index("--market") + 1]
+        market = MARKET_ALIASES.get(market, market)
         if market in MARKETS:
             frame.market_var.set(market)
 

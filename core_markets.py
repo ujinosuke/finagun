@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 US_PREFIX = "U_"
+US_INDEX_MARKET = "米国指数"  # 米国の銘柄一覧で、指数の行の「市場・商品区分」
 
 # 米国の指数(銘柄キー -> (Yahoo のティッカー、名前))
 US_INDICES = {

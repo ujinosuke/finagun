@@ -27,7 +27,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-from core_markets import US, US_INDICES, us_code, yahoo_ticker
+from core_markets import US, US_INDEX_MARKET, US_INDICES, us_code, yahoo_ticker
 from core_settings import data_root
 
 LISTED_STOCKS_DIR = data_root() / "listed_stocks"
@@ -36,7 +36,7 @@ NASDAQ100_URL = "https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies"
 # Wikipedia は名前のない取得を断るので、プログラムの名前を名乗る
 HEADERS = {"User-Agent": "ToreCan/0.1 (stock list updater)"}
 TIMEOUT = 30  # 秒
-SP500, NASDAQ100, INDEX = "S&P 500", "Nasdaq-100", "米国指数"
+SP500, NASDAQ100, INDEX = "S&P 500", "Nasdaq-100", US_INDEX_MARKET
 LISTED_COLUMNS = ["日付", "コード", "銘柄名", "市場・商品区分", "33業種コード", "33業種区分",
                   "17業種コード", "17業種区分", "規模コード", "規模区分", "ティッカー"]
 MIN_ROWS = {SP500: 450, NASDAQ100: 90}  # これより少なければ、表の読み違いとみなす
