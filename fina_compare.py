@@ -86,14 +86,16 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
+import pandas as pd
 import yfinance as yf
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from gui_theme import apply_theme
+from gui_theme import TEXT, apply_theme
 from core_settings import app_title, load_settings, profit_colors, settings_exist, update_settings
 from core_compare import (
     BENCHMARK_CHOICES, BENCHMARKS, CORRELATION_PERIODS, ITEMS, NO_BENCHMARK, Correlation, Financials,
@@ -102,7 +104,7 @@ from core_compare import (
 )
 from core_asset_value import HoldingInfo, asset_mtime, load_holdings
 from core_gather import BASE_DIR, csv_path_for, load_saved, resolve_code
-from core_markets import US, display_code, format_price, market_of
+from core_markets import JP, RATES, display_code, format_change, format_price, is_rate, market_of
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
     WATCHLIST_PATH, RESERVED_NAMES, add_codes, create_group, delete_group, load_groups, merge_groups, name_error,
@@ -231,6 +233,11 @@ SUMMARIES = {
 }
 SUMMARY_PREFIX = "summary:"  # 集計の行の iid の頭(銘柄コードと区別する)
 
+# 金利のタブ(2 つの利回りの重ね合わせと、その差 = スプレッド)
+RATE_DEFAULTS = ("R_US10Y", "R_JP10Y")  # 最初に選ぶ 2 本(米 10 年 − 日 10 年。ドル円を見るときの基本)
+RATE_PERIODS = {"6か月": 126, "1年": 250, "3年": 750, "5年": 1250, "全期間": None}  # 表示名 -> 営業日数
+RATE_DEFAULT_PERIOD = "3年"
+
 # 業績の数値表の種類
 FIN_TABLES = {"amount": "実額", "growth": "前期比", "margin": "営業利益率"}
 FIN_MODES = {"bar": "グラフ", "line": "折れ線", "table": "数値表"}  # 業績推移の表示(横に並べる順)
@@ -251,6 +258,7 @@ def series_style(n: int) -> tuple[str, str]:
 TEXT_PRIMARY = "#0b0b0b"
 TEXT_SECONDARY = "#52514e"
 GRID_COLOR = "#e6e5e1"
+SPREAD_COLOR = TEXT  # 金利のスプレッドの線(2 本の利回りの色と見分けるため、文字の色)
 
 # Excel 出力での数値の表示形式と列の幅(列の名前 -> (表示形式, 幅))
 EXCEL_FORMATS = {
@@ -345,7 +353,7 @@ def fetch_quote(code: str) -> Quote:
 
     米国株・米国指数は、バリュエーション・財務を今は取得しない(「—」)。株価だけ保存済みの日足の終値から出す。
     """
-    if market_of(code) is US:
+    if market_of(code) is not JP:  # 米国株・米国指数・金利
         try:
             daily = load_saved(csv_path_for(code))
         except (OSError, ValueError):
@@ -450,6 +458,7 @@ def read_compare() -> dict:
         "selected_group": "", "view": "table", "column_groups": list(DEFAULT_GROUPS),
         "benchmark": next(iter(BENCHMARKS)), "corr_period": "1年",
         "fin_item": "revenue", "fin_mode": "bar", "fin_table": "amount", "legacy_groups": [],
+        "rate_a": RATE_DEFAULTS[0], "rate_b": RATE_DEFAULTS[1], "rate_period": RATE_DEFAULT_PERIOD,
     }
     if not COMPARE_PATH.exists():
         return with_global_settings(state)
@@ -467,9 +476,10 @@ def read_compare() -> dict:
     elif state["legacy_groups"]:
         state["selected_group"] = state["legacy_groups"][0]["name"]
     choices = {
-        "view": ("table", "correlation", "financials"), "benchmark": tuple(BENCHMARK_CHOICES.values()),
+        "view": ("table", "correlation", "financials", "rates"), "benchmark": tuple(BENCHMARK_CHOICES.values()),
         "corr_period": tuple(CORRELATION_PERIODS), "fin_item": tuple(ITEMS), "fin_mode": tuple(FIN_MODES),
-        "fin_table": tuple(FIN_TABLES),
+        "fin_table": tuple(FIN_TABLES), "rate_a": tuple(RATES), "rate_b": tuple(RATES),
+        "rate_period": tuple(RATE_PERIODS),
     }
     for key, allowed in choices.items():
         if data.get(key) in allowed:
@@ -544,7 +554,7 @@ class CompareApp(ttk.Frame):
         self.settings = settings  # compare.json の内容(ttk の state() と名前が重ならないよう settings にする)
         self.groups = shared_groups(groups)  # ふつうのグループ(watchlist.json。ウォッチリストと共有)
         self.groups_mtime = watchlist_mtime()
-        self.listed = load_listed(us=True)  # 東証と米国(米国株・米国指数も比べられる)
+        self.listed = load_listed(us=True, rates=True)  # 東証と米国(米国株・米国指数)と金利
         self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有資産(資産管理の保有から)
         self.holding_codes: list[str] = list(self.holdings)
         self.asset_mtime = asset_mtime()
@@ -568,9 +578,12 @@ class CompareApp(ttk.Frame):
         self.table = TableView(self.notebook, self)
         self.correlation = CorrelationView(self.notebook, self)
         self.financials_view = FinancialsView(self.notebook, self)
-        self.views = {"table": self.table, "correlation": self.correlation, "financials": self.financials_view}
+        self.rate_view = RateView(self.notebook, self)
+        self.views = {"table": self.table, "correlation": self.correlation, "financials": self.financials_view,
+                      "rates": self.rate_view}
         for name, view in self.views.items():
-            self.notebook.add(view, text={"table": "比較表", "correlation": "相関", "financials": "業績推移"}[name])
+            self.notebook.add(view, text={"table": "比較表", "correlation": "相関", "financials": "業績推移",
+                                          "rates": "金利"}[name])
         self.notebook.select(self.views[settings["view"]])
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: self._on_view_changed())
 
@@ -887,6 +900,9 @@ class CompareApp(ttk.Frame):
     def compute_tech(self, codes: list[str]) -> None:
         bench = self.close(self.benchmark)
         for code in codes:
+            if is_rate(code):  # 金利は騰落率などを出さない(利回りがマイナスの時期もあり、計算できない)
+                self.techs[code] = TechMetrics(error="金利は「金利」のタブで見ます")
+                continue
             self.techs[code] = technical_metrics(self.daily(code), bench)
 
     def value(self, code: str, column: str) -> float | None:
@@ -897,8 +913,10 @@ class CompareApp(ttk.Frame):
                 return None
             return {"hold_qty": holding.quantity, "hold_value": holding.value, "hold_weight": holding.weight,
                     "hold_unrealized": holding.unrealized_pct}[column]
-        if column == "turnover20" and market_of(code) is US:
+        if column == "turnover20" and market_of(code) is not JP:
             return None  # 売買代金は円の列なので、ドルの米国株は出さない(円換算は今はしない)
+        if column in TECH_COLUMNS and is_rate(code):
+            return None  # 金利の騰落率などは意味が違うので出さない(金利は「金利」のタブで見る)
         if column in TECH_COLUMNS:
             tech = self.techs.get(code)
             return tech.values.get(column) if tech and not tech.error else None
@@ -991,7 +1009,7 @@ class CompareApp(ttk.Frame):
 
     def _show_lazy_view(self):
         current = self.nametowidget(self.notebook.select())
-        if current in (self.correlation, self.financials_view) and current.dirty:
+        if current in (self.correlation, self.financials_view, self.rate_view) and current.dirty:
             current.dirty = False
             current.show()
 
@@ -1098,9 +1116,12 @@ class CompareApp(ttk.Frame):
     # ---- 相関・業績の共通の部品 ----
 
     def matrix_codes(self) -> list[str]:
-        """相関に並べる銘柄(先頭がベンチマーク。株価データのないベンチマークは除く。二重には出さない)。"""
+        """相関に並べる銘柄(先頭がベンチマーク。株価データのないベンチマークは除く。二重には出さない)。
+
+        金利は除く(相関は終値の前日比リターンで計算するので、0 に近い利回りでは意味のある値にならない)。
+        """
         bench = [self.benchmark] if self.close(self.benchmark) is not None else []
-        return [*bench, *(c for c in self.codes if c != self.benchmark)]
+        return [*bench, *(c for c in self.codes if c != self.benchmark and not is_rate(c))]
 
     def label_of(self, code: str) -> MatrixLabel:
         if code == self.benchmark:
@@ -1765,6 +1786,106 @@ class FinancialsView(ttk.Frame):
                  "margin": "営業利益率(営業利益 ÷ 売上高。項目の欄には関係しません)"}[kind]
         self.note_var.set("\n".join([title + "。列は「何期前か」でそろえています(決算月は銘柄ごとに違います)。",
                                      *self._status_notes()]))
+
+
+# ---- 金利 ----
+
+class RateView(ttk.Frame):
+    """2 つの金利(国債の利回り)の重ね合わせと、その差(スプレッド = 1 本目 − 2 本目、ポイント)。
+
+    グループの銘柄とは関係なく、上の欄で 2 本を選ぶ(既定は米 10 年と日 10 年)。両方に値がある日だけで
+    差を出す(日米で休日が違う。日本国債は財務省の公表が 1 営業日遅れるので、最新の日は片方だけのことがある)。
+    """
+
+    def __init__(self, master, app: CompareApp):
+        super().__init__(master)
+        self.app = app
+        self.dirty = True
+        self.labels = {f"{display_code(code)} {name}": code for code, name in RATES.items()}
+        names = {code: label for label, code in self.labels.items()}
+
+        bar = ttk.Frame(self)
+        bar.pack(side="top", fill="x", padx=2, pady=(4, 4))
+        self.vars = []
+        for i, key in enumerate(("rate_a", "rate_b")):
+            ttk.Label(bar, text="1 本目" if i == 0 else "− 2 本目").pack(side="left", padx=(0 if i == 0 else 10, 4))
+            var = tk.StringVar(value=names[app.settings[key]])
+            box = ttk.Combobox(bar, textvariable=var, values=list(self.labels), state="readonly", width=24)
+            box.pack(side="left")
+            box.bind("<<ComboboxSelected>>", lambda e: self._on_change())
+            self.vars.append(var)
+        ttk.Label(bar, text="期間").pack(side="left", padx=(14, 4))
+        self.period_var = tk.StringVar(value=app.settings["rate_period"])
+        box = ttk.Combobox(bar, textvariable=self.period_var, values=list(RATE_PERIODS), state="readonly", width=7)
+        box.pack(side="left")
+        box.bind("<<ComboboxSelected>>", lambda e: self._on_change())
+
+        self.note_var = tk.StringVar()
+        ttk.Label(self, textvariable=self.note_var, foreground=TEXT_SECONDARY, justify="left", wraplength=1200).pack(
+            side="bottom", fill="x", padx=4, pady=4)
+        self.figure = Figure(figsize=(9, 5), dpi=100, layout="constrained")
+        self.ax, self.ax_spread = self.figure.subplots(2, 1, sharex=True, height_ratios=[3, 1.4])
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        self.canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+
+    def codes(self) -> tuple[str, str]:
+        return tuple(self.labels[var.get()] for var in self.vars)
+
+    def _on_change(self) -> None:
+        a, b = self.codes()
+        self.app.settings.update(rate_a=a, rate_b=b, rate_period=self.period_var.get())
+        self.app.save()
+        self.show()
+
+    def show(self) -> None:
+        """選んだ 2 本の利回りと、その差を描く。"""
+        codes = self.codes()
+        series = {}
+        for code in codes:
+            daily = load_saved(csv_path_for(code))
+            if daily is not None:
+                series[code] = daily["Close"].dropna()
+        for ax in (self.ax, self.ax_spread):
+            ax.clear()
+        missing = [display_code(c) for c in codes if c not in series]
+        if missing:
+            self.note_var.set(f"{'・'.join(missing)} のデータがありません。ホームの「データを更新」"
+                              "(または python core_gather.py --rates)で取得してください。")
+            self.canvas.draw_idle()
+            return
+        a, b = codes
+        days = RATE_PERIODS[self.period_var.get()]
+        both = pd.concat([series[a], series[b]], axis=1, keys=[a, b]).dropna()  # 両方に値がある日
+        start = both.index[-days] if days and len(both) > days else both.index[0]
+        for n, code in enumerate(codes):
+            line = series[code][series[code].index >= start]
+            color, _ = series_style(n)
+            self.ax.plot(line.index, line.values, color=color, linewidth=1.4,
+                         label=f"{display_code(code)} {RATES[code]}")
+        spread = (both[a] - both[b])[both.index >= start]
+        self.ax_spread.plot(spread.index, spread.values, color=SPREAD_COLOR, linewidth=1.4)
+        self.ax_spread.axhline(0, color=GRID_COLOR, linewidth=0.8)
+        self.ax.set_ylabel("利回り(%)")
+        self.ax_spread.set_ylabel("差(ポイント)")
+        self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}%"))
+        self.ax_spread.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.2f}"))
+        for ax in (self.ax, self.ax_spread):
+            ax.grid(True, color=GRID_COLOR, linewidth=0.6)
+        self.ax.legend(loc="upper left", frameon=False, fontsize=9)
+        self.ax_spread.set_title(f"スプレッド {display_code(a)} − {display_code(b)}", loc="left", fontsize=9)
+        self.canvas.draw_idle()
+
+        # 最新の値(それぞれの最終日)と、両方がそろう最後の日のスプレッド。変化幅は bp(0.01 ポイント)
+        notes = []
+        for code in codes:
+            s = series[code]
+            change = f"(前日比 {format_change(code, s.iloc[-1], s.iloc[-2])})" if len(s) > 1 else ""
+            notes.append(f"{display_code(code)} {s.iloc[-1]:.3f}%({s.index[-1]:%Y-%m-%d}){change}")
+        if len(spread):
+            previous = f"、前日比 {(spread.iloc[-1] - spread.iloc[-2]) * 100:+.1f}bp" if len(spread) > 1 else ""
+            notes.append(f"スプレッド {spread.iloc[-1]:+.3f} ポイント({spread.index[-1]:%Y-%m-%d}{previous})")
+        self.note_var.set("  /  ".join(notes) + "\n日本国債は財務省の公表が 1 営業日ほど遅れるため、"
+                          "スプレッドは両方に値がある最後の日で出しています。")
 
 
 # ---- Excel 出力 ----

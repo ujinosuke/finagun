@@ -3,6 +3,8 @@
 listed_stocks フォルダの最新の銘柄一覧 CSV(core_listup_stocks.py で生成)を読み込む。
 us=True のときは、米国の銘柄一覧(U2612.csv など。core_listup_us.py で生成)も続けて読む
 (米国の銘柄キーは U_AAPL の形。core_markets.py)。米国の銘柄一覧がなければ東証だけ。
+rates=True のときは、金利(日米の国債の利回り。R_US10Y など)の行も足す(「市場・商品区分」は「金利」)。
+スクリーニングは金利を対象にしないので、rates を付けずに読む。
 銘柄の検索では、銘柄コードまたは銘柄名の一部で銘柄を探す。
 全角・半角、大文字・小文字、ひらがな・カタカナは区別しない。
 
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from core_gather import EXCLUDED_MARKETS, latest_listed_stocks_csv
-from core_markets import US, display_code
+from core_markets import RATE_MARKET, RATES, US, display_code
 
 MAX_CANDIDATES = 50  # 検索で返す銘柄の最大の数
 
@@ -37,10 +39,17 @@ def _read_us_listed() -> pd.DataFrame | None:
         return None
 
 
-def load_listed(us: bool = False) -> pd.DataFrame:
+def _rate_rows() -> pd.DataFrame:
+    """金利のキーを、銘柄一覧と同じ列の行にする(検索や銘柄名の表示に使う)。"""
+    return pd.DataFrame([{"コード": code, "銘柄名": name, "市場・商品区分": RATE_MARKET, "33業種区分": "-"}
+                         for code, name in RATES.items()])
+
+
+def load_listed(us: bool = False, rates: bool = False) -> pd.DataFrame:
     """最新の銘柄一覧を読み込む(コードが行の名前。core_gather.py が取得しない市場は除く)。
 
     us=True なら、米国の銘柄一覧も後ろに足す(東証の銘柄の後に、U_AAPL などの行が並ぶ)。
+    rates=True なら、金利(R_US10Y など)の行も足す。
     """
     listed = pd.read_csv(latest_listed_stocks_csv(), dtype=str, encoding="utf-8-sig")
     listed = listed[~listed["市場・商品区分"].isin(EXCLUDED_MARKETS)].dropna(subset=["コード"])
@@ -48,12 +57,14 @@ def load_listed(us: bool = False) -> pd.DataFrame:
         us_listed = _read_us_listed()
         if us_listed is not None:
             listed = pd.concat([listed, us_listed.dropna(subset=["コード"])], ignore_index=True)
+    if rates:  # 金利は数が少ないので先頭に置く(「10年」などで探したとき、同じ順位の ETF より先に出す)
+        listed = pd.concat([_rate_rows(), listed], ignore_index=True)
     return listed.set_index("コード")
 
 
 def load_stock_names() -> dict[str, str]:
-    """最新の銘柄一覧(東証と米国)から、コード -> 銘柄名 の辞書を作る。銘柄一覧がなければ空の辞書。"""
-    names = {}
+    """最新の銘柄一覧(東証と米国)と金利から、コード -> 銘柄名 の辞書を作る。銘柄一覧がなければ金利だけ。"""
+    names = dict(RATES)
     try:
         listed = pd.read_csv(latest_listed_stocks_csv(), dtype=str, encoding="utf-8-sig")
         names.update(zip(listed["コード"], listed["銘柄名"]))

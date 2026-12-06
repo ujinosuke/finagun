@@ -31,7 +31,7 @@ import pandas as pd
 import yfinance as yf
 
 from core_gather import BASE_DIR
-from core_markets import US, display_code, market_of
+from core_markets import JP, display_code, market_of
 from core_indicators import atr as core_atr, sma
 from core_oscillators import RSI
 
@@ -47,7 +47,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 # 相関の期間(表示名 -> リターンの日数。None は全期間)
 CORRELATION_PERIODS = {"3か月": 60, "6か月": 120, "1年": 250, "全期間": None}
 
-US_NOT_SUPPORTED = "米国株の業績・バリュエーションは未対応です"
+US_NOT_SUPPORTED = "米国株・金利の業績・バリュエーションは未対応です"
 
 # ベンチマークの候補(コード -> 連動する指数)。先頭が既定。米国の指数(U_GSPC など)も選べる
 BENCHMARKS = {
@@ -296,8 +296,8 @@ def _number(value) -> float | None:
 def fetch_financials(code: str) -> Financials:
     """yfinance から 1 銘柄の年次の業績を取得する。取得できなければ error を入れて返す(例外は出さない)。"""
     now = datetime.now().isoformat(timespec="seconds")
-    if market_of(code) is US:  # 米国株・米国指数の業績は、今は取得しない(取りに行かない)
-        return Financials(code, [], "USD", now, US_NOT_SUPPORTED)
+    if market_of(code) is not JP:  # 米国株・米国指数・金利の業績は、今は取得しない(取りに行かない)
+        return Financials(code, [], market_of(code).currency, now, US_NOT_SUPPORTED)
     try:
         ticker = yf.Ticker(f"{code}.T")
         statement = ticker.income_stmt

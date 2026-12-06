@@ -19,6 +19,11 @@ ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具�
     python core_gather.py --us         # 米国の銘柄一覧の全銘柄(S&P 500・Nasdaq-100・主な指数)を取得・更新
     python core_gather.py 7203 6758    # 指定した銘柄だけを取得・更新
     python core_gather.py U_AAPL ^GSPC # 米国の銘柄は U_ + ティッカー、指数は ^ 付きでも指定できる
+    python core_gather.py --rates      # 日米の国債の利回り(R_US10Y・R_JP10Y など)を取得・更新
+
+金利(国債の利回り。core_markets.py の「金利」)も同じ CSV の形で保存する(Close に利回り %)。
+米国債(R_US...)は yfinance の金利指数(^TNX など)をここで取り、日本国債(R_JP...)は core_rates.py が
+財務省の国債金利情報から取る(gather に渡せば振り分ける)。
 """
 
 import logging
@@ -39,7 +44,10 @@ try:  # 古い yfinance(0.2 系)は、取得できなかった銘柄のエラー
 except ImportError:
     yf_shared = None
 
-from core_markets import JP, US, Market, code_of_csv, csv_name, csv_pattern, market_of, parse_code, yahoo_ticker
+from core_markets import (
+    JP, RATE_JP, RATE_MARKETS, US, Market, code_of_csv, csv_name, csv_pattern, display_code, market_codes, market_of,
+    parse_code, yahoo_ticker,
+)
 from core_settings import APP_DIR, acquire_lock, data_root, release_lock
 
 # BASE_DIR は保存ファイル(asset.json など)を置くプログラムのフォルダ。
@@ -62,6 +70,8 @@ BATCH_INTERVAL = 1.0
 RETRY_WAIT = 30
 # データ更新の実行中に置くロックファイル(同時に 2 か所から更新しないため)
 GATHER_LOCK = APP_DIR / "gather.lock"
+# 金利がこれより大きい日は、10 倍の表記とみなして 1/10 にする(%)
+RATE_SCALE_LIMIT = 20.0
 # 取得しない市場。PRO Market はプロ投資家向けで個人は通常売買できず、Yahoo にデータがない銘柄も多い
 EXCLUDED_MARKETS = {"PRO Market"}
 
@@ -133,13 +143,19 @@ def resolve_code(text: str) -> str:
     """入力された銘柄を銘柄キーにする(core_markets.parse_code)。
 
     "AAPL" のように U_ を付けずに入れたティッカーは、東証にその CSV がなく米国にあれば、米国の銘柄とみなす。
+    "US10Y" のように R_ を付けずに入れた金利も、その CSV があれば金利のキーにする。
     """
     code = parse_code(text)
     if code and not csv_path_for(code).exists():
-        us = parse_code(f"U_{code}")
-        if csv_path_for(us).exists():
-            return us
+        for other in (parse_code(f"U_{code}"), parse_code(f"R_{code}")):
+            if csv_path_for(other).exists():
+                return other
     return code
+
+
+def rate_codes() -> list[str]:
+    """日米の国債の利回りのキー(米国債・日本国債。core_markets の US_RATES・JP_RATES)。"""
+    return [code for market in RATE_MARKETS for code in market_codes(market)]
 
 
 def csv_path_for(code: str) -> Path:
@@ -184,6 +200,10 @@ def clean(raw: pd.DataFrame, market: Market = JP) -> pd.DataFrame:
     # 1467.4000244140625 のような浮動小数点の誤差を丸める
     df[PRICE_COLUMNS] = df[PRICE_COLUMNS].round(4)
     df["Volume"] = df["Volume"].fillna(0).astype("int64")
+    if market.kind == "rate":
+        # 金利指数は 10 倍の表記(42.5 = 4.25%)で返ることがあるので、% にそろえる(20% を超える利回りはないとみなす)
+        scaled = df["Close"] > RATE_SCALE_LIMIT
+        df.loc[scaled, PRICE_COLUMNS] = (df.loc[scaled, PRICE_COLUMNS] / 10).round(4)
 
     # 取引時間中や引け直後は当日の足が未確定なので除く(取引所の時刻で判定する)
     now = datetime.now(market.timezone)
@@ -352,6 +372,14 @@ def gather(codes: list[str], on_progress: Callable[[int, int], None] | None = No
 
 
 def _gather(codes: list[str], gatherer: Gatherer) -> Gatherer:
+    # 日本国債の利回りは yfinance にないので、財務省の CSV から取る(core_rates.py。全年限まとめて 1 回)
+    jp_rates = [code for code in codes if market_of(code) is RATE_JP]
+    if jp_rates:
+        import core_rates  # core_rates は core_gather を読み込むので、ここで読み込む
+        gatherer.check_cancel()
+        gatherer.results.update(core_rates.update_jp_rates(jp_rates))
+        gatherer._progress()
+        codes = [code for code in codes if code not in jp_rates]
     for attempt in range(2):
         last_rows = {code: load_last_row(csv_path_for(code)) for code in codes}
         new_codes = [code for code, last in last_rows.items() if last is None]
@@ -359,7 +387,7 @@ def _gather(codes: list[str], gatherer: Gatherer) -> Gatherer:
         gatherer.fetch_full(new_codes)
         gatherer.update(existing)
 
-        codes = gatherer.failed()
+        codes = [code for code in gatherer.failed() if code not in jp_rates]  # 財務省の分は取り直さない
         if not codes or attempt == 1:
             break
         if gatherer.on_progress is None:
@@ -397,6 +425,10 @@ def expected_last_day(now: datetime | None = None, market: Market = JP) -> str:
     day = now.date() - timedelta(days=1 if now.hour < market.ready_hour else 0)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
+    for _ in range(market.lag_days):  # 公表の遅れ(日本国債の利回りは翌営業日に出ることが多い)
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
     return day.isoformat()
 
 
@@ -421,9 +453,12 @@ def data_status(now: datetime | None = None, market: Market = JP) -> DataStatus:
     dated = {day: n for day, n in last_days.items() if day}
     latest = max(dated, key=lambda day: (dated[day], day)) if dated else None
     behind = sum(n for day, n in last_days.items() if latest is None or day < latest)
+    saved = {code_of_csv(p.stem) for p in paths}
+    if market.kind == "rate":  # 金利は銘柄一覧がなく、キーが決まっている(core_markets)
+        return DataStatus(len(paths), latest, behind, expected_last_day(now, market), None,
+                          sum(1 for code in market_codes(market) if code not in saved))
     try:
         listed_csv = latest_listed_stocks_csv(market)
-        saved = {code_of_csv(p.stem) for p in paths}
         missing = sum(1 for code in listed_codes(listed_csv) if code not in saved)
         name = listed_csv.stem
     except (FileNotFoundError, OSError, KeyError):
@@ -435,7 +470,10 @@ def main() -> int:
     STOCK_DATABASE_DIR.mkdir(exist_ok=True)
 
     args = sys.argv[1:]
-    if args and args != ["--us"]:
+    if args == ["--rates"]:
+        codes = rate_codes()
+        print(f"日米の国債の利回り {len(codes)} 本を取得します")
+    elif args and args != ["--us"]:
         codes = [parse_code(code) for code in args]
     elif args == ["--us"]:
         listed_csv = latest_listed_stocks_csv(US)
@@ -461,7 +499,7 @@ def main() -> int:
     # 結果: 銘柄数が少なければ 1 銘柄ずつ、多ければ種類ごとの件数を表示する
     if len(codes) <= 20:
         for code in codes:
-            print(f"{yahoo_ticker(code)}: {gatherer.results[code]}")
+            print(f"{display_code(code)}: {gatherer.results[code]}")
     counts = defaultdict(int)
     for message in gatherer.results.values():
         counts[message.split("]")[0] + "]"] += 1

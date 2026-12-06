@@ -56,6 +56,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from core_gather import csv_path_for, load_last_row, load_saved
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
+from core_markets import is_rate
 from core_settings import APP_DIR, Settings, current_settings, market_colors
 
 THUMBNAIL_DIR = APP_DIR / "cache" / "thumbnails"
@@ -69,6 +70,8 @@ PANE_HEIGHTS = (4, 1)   # 価格の段 : 出来高の段(gui_chart と同じ)
 MARK_COLOR = "#2962ff"  # 合図の日の印(▼)。上昇・下落の意味の色ではないので market_colors には従わない
 MARK_BAND = "#2962ff"   # 合図の日の足の後ろに敷く薄い帯
 GRID_COLOR = "#e6e6e6"
+# 金利(国債の利回り)の折れ線。gui_theme.ACCENT と同じ色(core_ からは gui_theme を読み込めないので値を写す)
+RATE_LINE_COLOR = "#2563EB"
 # まとめて作るときに同時に動かすプロセスの数と、1 つのプロセスにまとめて渡す銘柄数
 WORKERS = max(1, min((os.cpu_count() or 2) - 1, 8))
 CHUNK_SIZE = 4
@@ -133,7 +136,10 @@ def make_thumbnail(code: str, signal_date: pd.Timestamp | None, style: Thumbnail
         return None
     THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.stem + ".tmp.png")
-    render(daily.dropna(), _day(signal_date), style, temporary)
+    if is_rate(code):  # 金利は折れ線(出来高の段・合図の印なし)。描き分けは core_markets のカテゴリで決める
+        render_rate(daily.dropna(), style, temporary)
+    else:
+        render(daily.dropna(), _day(signal_date), style, temporary)
     temporary.replace(path)
     _remove_old(code, keep=path)
     return path
@@ -291,6 +297,40 @@ def render(daily: pd.DataFrame, signal_date: pd.Timestamp | None, style: Thumbna
         fig.savefig(path, dpi=DPI, format="png", facecolor="white")
     finally:
         fig.clear()  # pyplot を使わないので登録はされないが、線などをすぐに手放す
+        del fig
+
+
+def render_rate(daily: pd.DataFrame, style: ThumbnailStyle, path: Path) -> None:
+    """金利(利回り %)の直近 style.period 本を、終値の折れ線で描いて PNG に保存する。
+
+    ローソク足・移動平均・出来高の段・合図の印は描かない。大きさと余白は株価のサムネイルと同じ。
+    """
+    bars = daily.iloc[-style.period:]
+    n = len(bars)
+    width_in = WIDTH_PX / DPI
+    fig = Figure(figsize=(width_in, width_in * ASPECT), dpi=DPI)
+    FigureCanvasAgg(fig)
+    try:
+        ax = fig.add_subplot()
+        fig.subplots_adjust(left=0.06, right=0.89, top=0.97, bottom=0.08)
+        ax.yaxis.tick_right()
+        ax.grid(True, color=GRID_COLOR, linewidth=0.5)
+        ax.set_axisbelow(True)
+        ax.tick_params(labelsize=7, length=2, pad=2)
+        ax.plot(range(n), bars["Close"], color=RATE_LINE_COLOR, linewidth=1.2)
+        low, high = bars["Close"].min(), bars["Close"].max()
+        pad = (high - low) * 0.08 or abs(high) * 0.02 or 0.05
+        ax.set_xlim(-1, n + 1)
+        ax.set_ylim(low - pad, high + pad)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}%"))
+        dates = bars.index
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        ax.xaxis.set_major_formatter(FuncFormatter(
+            lambda v, _: f"{dates[round(v)]:%Y/%m/%d}" if 0 <= round(v) < n else ""))
+        fig.savefig(path, dpi=DPI, format="png", facecolor="white")
+    finally:
+        fig.clear()
         del fig
 
 

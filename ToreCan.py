@@ -14,7 +14,8 @@
     株価データ      最終日・収録銘柄数と、最新かどうか。「データを更新」で core_gather.py と同じ取得・更新を、
                     このホームの中で行う(進み具合を出し、100 銘柄の切れ目で中止できる)。
                     米国の銘柄一覧(U2612.csv など。core_listup_us.py)があれば、米国株・米国指数も一緒に更新し、
-                    米国の最終日・銘柄数も出す(最終日は市場ごと。米国は東部時間で判定する)
+                    米国の最終日・銘柄数も出す(最終日は市場ごと。米国は東部時間で判定する)。
+                    日米の国債の利回り(金利。core_rates.py)も一緒に更新し、米国・日本の最終日を出す
     銘柄一覧       最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
                     listed_stocks に JPX の data_j.xlsx が置かれていれば、ホームを開いたとき(株価データを
                     調べるとき)に、その「日付」の年月の CSV(T2611.csv など)を自動で作る
@@ -47,7 +48,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import core_gather
 import core_listup_stocks
-from core_markets import US, display_code
+from core_markets import RATE_MARKETS, US, display_code
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
@@ -301,14 +302,17 @@ class DataCard:
                 # 新しい月の data_j.xlsx が置かれていれば、先に銘柄一覧の CSV を作る
                 self.queue.put(("listed", core_listup_stocks.update_listed()))
                 us = core_gather.data_status(market=US)
+                rates = [core_gather.data_status(market=m) for m in RATE_MARKETS]  # 米国債・日本国債の利回り
                 # 米国の株価も銘柄一覧もなければ、米国の行は出さない
-                self.queue.put(("status", core_gather.data_status(), us if us.files or us.listed_name else None))
+                self.queue.put(("status", core_gather.data_status(), us if us.files or us.listed_name else None,
+                                rates))
             except Exception as e:  # noqa: BLE001  調べられなくても、画面は動かし続ける
                 self.queue.put(("status_error", f"{type(e).__name__}: {e}"))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _show_status(self, status: core_gather.DataStatus, us: core_gather.DataStatus | None = None) -> None:
+    def _show_status(self, status: core_gather.DataStatus, us: core_gather.DataStatus | None = None,
+                     rates: list[core_gather.DataStatus] | None = None) -> None:
         self.status = status
         if status.files == 0:
             self.latest_var.set("株価データがありません")
@@ -329,6 +333,12 @@ class DataCard:
                 notes.append(f"米国  最終日 {us.latest or 'なし'}  {us_state}  収録 {us.files:,} 銘柄"
                              + (f"(データのない銘柄 {us.listed_missing:,})" if us.listed_missing else ""))
                 if not us.up_to_date:
+                    self.latest_label.configure(foreground=WARNING)
+            if rates:  # 金利(国債の利回り)。日本国債は財務省の公表が 1 営業日遅れるのを見込んで判定
+                parts = [f"{m.name.removesuffix('金利')} {s.latest or 'なし'}" for m, s in zip(RATE_MARKETS, rates)]
+                fresh = all(s.up_to_date for s in rates)
+                notes.append(f"金利  最終日 {' / '.join(parts)}  {'✓ 最新' if fresh else '更新が必要'}")
+                if not fresh:
                     self.latest_label.configure(foreground=WARNING)
             self.count_var.set("\n".join(notes))
         self.home.listed_card.show(status.listed_name)
@@ -354,6 +364,9 @@ class DataCard:
             us_codes = core_gather.listed_codes(us_csv)
             codes += us_codes
             target += f"と、米国 {us_csv.name} の {len(us_codes):,} 銘柄"
+        rates = core_gather.rate_codes()  # 日米の国債の利回りも一緒に更新する
+        codes += rates
+        target += f"、日米の国債の利回り {len(rates)} 本"
         if not messagebox.askyesno(
             APP_NAME, f"{target}の株価を取得・更新します。\n"
                       "数分かかります(初回は数十分)。始めますか?", parent=self.card,
@@ -403,7 +416,7 @@ class DataCard:
                 self.home.listed_card.set_convert_results(message[1])
             elif kind == "status":
                 self.checking = False
-                self._show_status(message[1], message[2])
+                self._show_status(message[1], message[2], message[3])
             elif kind == "status_error":
                 self.checking = False
                 self.latest_var.set(f"株価データを調べられません: {message[1]}")

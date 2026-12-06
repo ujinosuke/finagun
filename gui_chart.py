@@ -67,9 +67,9 @@ from matplotlib.patches import FancyArrowPatch, Polygon, Rectangle
 from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-from gui_theme import apply_theme
+from gui_theme import ACCENT, apply_theme
 from core_gather import csv_path_for, load_saved, resolve_code
-from core_markets import display_code
+from core_markets import display_code, format_change, is_rate
 from core_chartstore import chart_mtime, delete_chart, load_chart, save_chart
 from core_settings import app_title, load_settings, market_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
@@ -85,6 +85,7 @@ matplotlib.rcParams["font.family"] = ["Yu Gothic", "Meiryo", "MS Gothic", "sans-
 
 # 陽線・陰線の色。全体設定(settings.json)の色の決まりに従う(海外式: 上昇が緑、日本式: 上昇が赤)
 UP_COLOR, DOWN_COLOR = market_colors()
+RATE_LINE_COLOR = ACCENT  # 金利(利回り)の折れ線の色
 # 図形の色の候補。先頭が最初の色
 DRAW_COLORS = ["#2962ff", "#f23645", "#089981", "#ff9800", "#9c27b0", "#131722"]
 
@@ -295,7 +296,7 @@ class ChartFrame(ttk.Frame):
         # 銘柄コードまたは銘柄名の一部で探す。銘柄一覧にないコード(上場廃止など)も、そのまま入力して表示できる
         if self.searchable:
             try:
-                index = stock_index(load_listed(us=True))  # 米国株・米国指数も探せる
+                index = stock_index(load_listed(us=True, rates=True))  # 米国株・米国指数・金利も探せる
             except FileNotFoundError:  # 銘柄一覧がなくても、コードの入力で表示できるようにする
                 index = []
             self.search = StockSearchBox(
@@ -412,12 +413,14 @@ class ChartFrame(ttk.Frame):
         self.candle_artists, self.indicator_artists, self.drawing_artists = [], [], []
         self.oscillator_artists, self.condition_artists, self.trade_artists = [], [], []
         panes = ["price"]
-        if self.volume_var.get():
-            panes.append("volume")
-        if self.oscillator_on_var.get():
-            panes.append("oscillator")
-        if self.condition_on_var.get():
-            panes.append("condition")
+        # 金利は利回りの折れ線だけを出す(出来高がなく、テクニカル指標も今は使わない。下段は出さない)
+        if not self.rate_mode:
+            if self.volume_var.get():
+                panes.append("volume")
+            if self.oscillator_on_var.get():
+                panes.append("oscillator")
+            if self.condition_on_var.get():
+                panes.append("condition")
 
         grid = self.fig.add_gridspec(
             len(panes), 1, height_ratios=[PANE_HEIGHTS[p] for p in panes], hspace=0.03,
@@ -443,6 +446,8 @@ class ChartFrame(ttk.Frame):
         # 横軸は足の番号。休日の隙間を作らないため、日付ではなく番号で並べる
         bottom.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=True))
         bottom.xaxis.set_major_formatter(FuncFormatter(self._format_date))
+        if self.rate_mode:  # 金利の縦軸は %
+            self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}%"))
         if self.ax_vol:
             self.ax_vol.yaxis.set_major_locator(MaxNLocator(nbins=3))
             # 出来高のない指数(^VIX など)は目盛りが 1 未満になるので、その目盛りは出さない
@@ -542,10 +547,20 @@ class ChartFrame(ttk.Frame):
         self._draw_trades()
         self._render_drawings()
 
+    @property
+    def rate_mode(self) -> bool:
+        """金利(国債の利回り)を表示しているか。ローソク足ではなく終値(利回り)の折れ線で描く。"""
+        return self.code is not None and is_rate(self.code)
+
     def _draw_candles(self):
         for artist in self.candle_artists:
             artist.remove()
         b = self.bars
+        if self.rate_mode:  # 金利は終値(利回り %)の折れ線。出来高は描かない
+            (line,) = self.ax.plot(range(len(b)), b["Close"], color=RATE_LINE_COLOR, linewidth=1.4, zorder=2)
+            self.candle_artists = [line]
+            self.volume_values = None
+            return
         w = BODY_HALF_WIDTH
         colors = [UP_COLOR if c >= o else DOWN_COLOR for o, c in zip(b["Open"], b["Close"])]
         wicks = [((i, lo), (i, hi)) for i, (lo, hi) in enumerate(zip(b["Low"], b["High"]))]
@@ -579,6 +594,9 @@ class ChartFrame(ttk.Frame):
         for artist in self.indicator_artists:
             artist.remove()
         self.indicator_artists = []
+        self.indicator_values = None
+        if self.rate_mode:  # 金利にはインジケーターを重ねない
+            return
         x = range(len(self.bars))
         values = []
         handles = []  # 凡例に出す線
@@ -951,10 +969,14 @@ class ChartFrame(ttk.Frame):
         if not 0 <= i < len(self.bars):
             return
         bar = self.bars.iloc[i]
-        text = (
-            f"{self.bars.index[i]:%Y-%m-%d}   始 {bar['Open']:,.1f}   高 {bar['High']:,.1f}   "
-            f"安 {bar['Low']:,.1f}   終 {bar['Close']:,.1f}   出来高 {int(bar['Volume']):,}"
-        )
+        if self.rate_mode:  # 金利は利回り(%)と、前の足からの変化幅(bp)
+            change = format_change(self.code, bar["Close"], self.bars["Close"].iloc[i - 1]) if i else ""
+            text = f"{self.bars.index[i]:%Y-%m-%d}   利回り {bar['Close']:.3f}%   {change}".rstrip()
+        else:
+            text = (
+                f"{self.bars.index[i]:%Y-%m-%d}   始 {bar['Open']:,.1f}   高 {bar['High']:,.1f}   "
+                f"安 {bar['Low']:,.1f}   終 {bar['Close']:,.1f}   出来高 {int(bar['Volume']):,}"
+            )
         if self.indicator_values is not None:
             for column, value in self.indicator_values.iloc[i].items():
                 if not pd.isna(value):
@@ -976,7 +998,7 @@ class ChartFrame(ttk.Frame):
                 if row[state]:
                     text += f"   【{condition.name}: {style.label}】 {row.get('note', '')}"
         if event.inaxes is self.ax:
-            text += f"      カーソル {event.ydata:,.1f}"
+            text += f"      カーソル {event.ydata:.3f}%" if self.rate_mode else f"      カーソル {event.ydata:,.1f}"
         self.info_var.set(text)
 
     # ---- 座標の変換 ----
