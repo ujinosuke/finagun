@@ -54,5 +54,8 @@ backup/
 # チャートの表示と図形(銘柄ごと。git 管理外)
 charts/
 
+# スクリーニングのサムネイル(ミニチャートの PNG。core_thumbnails.py。git 管理外)
+cache/
+
 # PICO との会話
 pico_*

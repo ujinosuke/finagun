@@ -6,7 +6,8 @@
     __version__ をこの 1 か所だけで持つ。ホーム画面と、全プログラムのタイトルバー(app_title)で使う。
     上げ方: 変更のたびに 0.1.xxx の xxx(3 桁)を 1 つ上げる(0.1.003 → 0.1.004)。メジャー・マイナーは本人が決めたときだけ上げる。README.md の更新履歴に 1 行足す。
 全体設定(settings.json)
-    色の決まり(日本式・海外式)、銘柄比較のベンチマーク・相関の期間、データフォルダの場所。
+    色の決まり(日本式・海外式)、銘柄比較のベンチマーク・相関の期間、データフォルダの場所、
+    スクリーニングのサムネイル一覧の列数など。
     各プログラムは起動時に 1 回読む(開いている間にホームで変えても、起動し直すまで反映されない)。
 ロックファイル
     ToreCan.py の二重起動の防止(torecan.lock)と、データ更新の同時実行の防止(gather.lock)に使う。
@@ -26,7 +27,7 @@ import sys
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
-__version__ = "0.1.007"
+__version__ = "0.1.008"
 
 APP_DIR = Path(__file__).resolve().parent  # プログラムのフォルダ(保存ファイルの置き場所)
 SETTINGS_PATH = APP_DIR / "settings.json"
@@ -43,6 +44,7 @@ TEXT_RED = "#d32f2f"
 # 選べる値(fina_compare と同じ。ここで持つのは、このモジュールが他を import しないため)
 BENCHMARK_CODES = ("1306", "1321", "1591", "2516", "1343", "1577", "")  # "" は「なし」
 CORRELATION_PERIOD_NAMES = ("3か月", "6か月", "1年", "全期間")
+THUMBNAIL_COLUMN_CHOICES = (1, 2, 3)  # スクリーニングのサムネイル一覧の列数
 
 
 def app_title(name: str) -> str:
@@ -62,6 +64,7 @@ class Settings:
     chart_defaults: dict = field(default_factory=dict)
     draw_color: str = ""            # チャートで図形を描く色(全銘柄で 1 つ)。空なら gui_chart の最初の色
     help_tooltips: bool = True      # 投資用語にマウスを乗せたとき、説明の吹き出しを出すか(gui_help.py)
+    thumbnail_columns: int = 2      # スクリーニングのサムネイル一覧の列数(1 - 3。fina_screening.py)
 
 
 CHART_DEFAULT_KEYS = {  # chart_defaults の項目 -> 値の型
@@ -73,6 +76,7 @@ CHOICES = {
     "color_scheme": tuple(COLOR_SCHEMES),
     "benchmark": BENCHMARK_CODES,
     "corr_period": CORRELATION_PERIOD_NAMES,
+    "thumbnail_columns": THUMBNAIL_COLUMN_CHOICES,
 }
 
 
@@ -83,7 +87,8 @@ def parse_settings(data) -> Settings:
         for f in fields(Settings):
             value = data.get(f.name)
             if f.name in CHOICES:
-                if value in CHOICES[f.name]:
+                # True == 1 なので、bool は数の選択肢に入れない
+                if value in CHOICES[f.name] and not isinstance(value, bool):
                     values[f.name] = value
             elif f.name == "chart_defaults":
                 if isinstance(value, dict):
@@ -248,6 +253,12 @@ def _self_test() -> None:
         assert load_settings(path) == Settings(data_dir="D:/data")
         path.write_text("{壊れた", encoding="utf-8")
         assert load_settings(path) == Settings() and path.with_name("settings.json.bak").exists()
+        path.write_text('{"thumbnail_columns": 3}', encoding="utf-8")
+        assert load_settings(path).thumbnail_columns == 3
+        path.write_text('{"thumbnail_columns": 5}', encoding="utf-8")
+        assert load_settings(path).thumbnail_columns == 2
+        path.write_text('{"thumbnail_columns": true}', encoding="utf-8")
+        assert load_settings(path).thumbnail_columns == 2
         assert market_colors(Settings()) == (GREEN, RED) and market_colors(Settings("japan")) == (RED, GREEN)
 
         lock = Path(directory) / "test.lock"

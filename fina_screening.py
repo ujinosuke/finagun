@@ -33,8 +33,18 @@
     チャートの表示  一覧の銘柄をダブルクリック(または Enter)で、チャートのウィンドウを開く。
                     開いている間は、一覧で銘柄を選び直す(上下キーでも)と、チャートもその銘柄に変わる。
                     点灯したシグナルが、チャートの選択肢にあるコンディションなら最下段に出す
+    表示の切り替え  結果の上の「リスト」「サムネイル」。サムネイルはミニチャート(core_thumbnails.py)を
+                    格子に並べる(gui_thumbgrid.py)。並び順はリストと同じ(見出しで並べ替えると両方変わる)。
+                    列数(1 - 3)は全体設定(settings.json の thumbnail_columns)に保存する。
+                    サムネイルは、スクリーニングが終わったあとに作る(進み具合は左下のバー)。
+                    画像か「チャートへ」で、その銘柄のチャートのウィンドウを開く
+    印              ♥ ハート / ✔ いいね / ▲ 上げ / ▼ 下げ。リストは印の列のクリック、サムネイルは印のボタンで
+                    付け外しする(両方に同じ状態が出る)。ハートといいねは別々に、上げと下げはどちらか 1 つ
+                    (もう一度押すと外れる)。印はその回の結果の中だけのもので、保存しない
+                    (次のスクリーニングで消える)。「印で絞り込み」で、印のある銘柄だけを出せる。
+                    「ハートをウォッチリストへ」で、ハートの銘柄をウォッチリストのグループに足す
 
-判定は 1 銘柄ごとに独立しているので、複数のプロセスに分けて同時に行う。
+判定は 1 銘柄ごとに独立しているので、複数のプロセスに分けて同時に行う。サムネイルの作成も同じ。
 """
 
 import math
@@ -47,6 +57,7 @@ import tkinter as tk
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 import numpy as np
@@ -54,18 +65,20 @@ import pandas as pd
 
 from core_condition import CONDITIONS
 from core_gather import APP_DIR, csv_path_for, load_saved
-from core_settings import app_title
+from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
 from core_stocks import load_listed
 from core_strategies import (
     BUILTIN_SETS, DEFAULT_FRESHNESS, MAX_FRESHNESS, ConditionSet, RuleStrategy, all_strategies, load_user_presets,
     save_user_presets,
 )
+from core_thumbnails import ThumbnailStyle, cached_path, current_style, make_thumbnail
 from core_watchlist import WATCHLIST_PATH, add_codes
 from gui_chart import ChartFrame
 from gui_conditionset import ConditionSetEditor
 from gui_theme import PAD, apply_theme
 from gui_help import attach as attach_help, attach_headings
 from gui_menu import bind_tree, popup_stock_menu
+from gui_thumbgrid import MARKS, ThumbItem, ThumbnailGrid
 from gui_widgets import add_to_watchlist, ask_watchlist_group
 
 # 市場の選択肢(表示名 -> 「市場・商品区分」の先頭の文字)。先頭が最初に選ばれる。
@@ -90,8 +103,13 @@ PREFIX_BUILTIN = "組み込み: "
 PREFIX_STRATEGY = "ストラテジー: "
 PREFIX_USER = "保存: "
 
-# 一覧の列(列の名前 -> (見出し、幅、文字の寄せ方))
+MAX_THUMBNAILS = 200  # サムネイルを作る銘柄数の上限(一覧の並びの先頭から)
+
+# 一覧の列(列の名前 -> (見出し、幅、文字の寄せ方))。先頭の 3 列は印(クリックで付け外し)
 LIST_COLUMNS = {
+    "heart": (MARKS["heart"][0], 30, "center"),
+    "like": (MARKS["like"][0], 30, "center"),
+    "trend": ("読み", 40, "center"),
     "code": ("コード", 54, "center"),
     "name": ("銘柄名", 150, "w"),
     "signal": ("シグナル", 260, "w"),
@@ -100,6 +118,18 @@ LIST_COLUMNS = {
     "change": ("前日比", 62, "e"),
     "industry": ("業種", 130, "w"),
 }
+MARK_COLUMNS = {"heart": "heart", "like": "like", "trend": None}  # 印の列 -> 印(読みの列は上げ・下げ)
+
+# 印での絞り込み(表示名 -> 残す銘柄の印の条件)
+MARK_FILTERS = {
+    "すべて": None,
+    f"{MARKS['heart'][0]} ハートだけ": {"heart"},
+    f"{MARKS['like'][0]} いいねだけ": {"like"},
+    f"{MARKS['up'][0]} 上げだけ": {"up"},
+    f"{MARKS['down'][0]} 下げだけ": {"down"},
+    "印のあるものだけ": set(MARKS),
+}
+VIEWS = ("リスト", "サムネイル")
 
 
 @dataclass(frozen=True)
@@ -166,6 +196,19 @@ def judge(condition_set: ConditionSet, code: str) -> Judgement:
         return Judgement(code, error=f"{type(e).__name__}: {e}")
 
 
+def thumbnail_job(style: ThumbnailStyle, item: tuple[str, pd.Timestamp | None]) -> tuple[str, str | None]:
+    """1 銘柄のサムネイルを作り、(コード, PNG の場所) を返す。作れなければ場所は None。
+
+    別のプロセスで動かすので、例外は外に出さない。
+    """
+    code, signal_date = item
+    try:
+        path = make_thumbnail(code, signal_date, style)
+    except Exception:  # noqa: BLE001  壊れた CSV など。その銘柄は画像なしにして次へ進む
+        path = None
+    return code, None if path is None else str(path)
+
+
 def open_compare(group: str) -> None:
     """銘柄比較(fina_compare.py)を、ウォッチリストのグループを選んだ状態で開く。"""
     executable, flags = sys.executable, 0
@@ -196,6 +239,15 @@ class ScreeningFrame(ttk.Frame):
         self.cancel = threading.Event()
         self.running = False
         self.sort_column, self.sort_reverse = "signal_date", True
+        # 印(コード -> 付いている印の集まり)。一覧とサムネイルで共有する。その回の結果の中だけで、保存しない
+        self.marks: dict[str, set[str]] = {}
+        # サムネイル(コード -> PNG の場所。作れなかった銘柄は None)。スクリーニングをやり直すと空にする
+        self.thumbs: dict[str, Path | None] = {}
+        self.thumb_queue = queue.Queue()      # サムネイルを作るスレッドから画面への受け渡し
+        self.thumb_cancel = threading.Event()
+        self.thumb_running = False
+        self.thumb_style = current_style()    # 全体設定の色など(起動時に 1 回決める)
+        self.summary = ""                     # 結果のまとめ(サムネイルを作り終えたら、状態の欄に戻す)
 
         panes = ttk.PanedWindow(self, orient="horizontal")
         panes.pack(fill="both", expand=True)
@@ -378,8 +430,35 @@ class ScreeningFrame(ttk.Frame):
         ttk.Button(bar, text="全銘柄をウォッチリストへ", command=lambda: self._add_to_watchlist(True)).pack(
             side="left", padx=(4, 0))
         ttk.Button(bar, text="銘柄比較に送る", command=self._send_to_compare).pack(side="left", padx=(4, 0))
-        frame = ttk.Frame(parent)
-        frame.pack(side="top", fill="both", expand=True, padx=(4, 0), pady=(PAD, 0))
+        ttk.Button(bar, text="ハートをウォッチリストへ", command=self._add_hearts_to_watchlist).pack(
+            side="left", padx=(4, 0))
+
+        # 表示の切り替え・列数・印での絞り込み
+        bar = ttk.Frame(parent)
+        bar.pack(side="top", fill="x", padx=4, pady=(PAD, 0))
+        self.view_var = tk.StringVar(value=VIEWS[0])
+        for view in VIEWS:
+            ttk.Radiobutton(bar, text=view, value=view, variable=self.view_var, command=self._show_view).pack(
+                side="left", padx=(0, 8))
+        ttk.Label(bar, text="列").pack(side="left", padx=(8, 4))
+        self.columns_var = tk.StringVar(value=str(current_settings().thumbnail_columns))
+        columns_box = ttk.Combobox(bar, textvariable=self.columns_var, values=[str(n) for n in THUMBNAIL_COLUMN_CHOICES],
+                                   state="readonly", width=3)
+        columns_box.pack(side="left")
+        columns_box.bind("<<ComboboxSelected>>", lambda e: self._on_columns())
+        ttk.Label(bar, text="印で絞り込み").pack(side="left", padx=(16, 4))
+        self.mark_filter_var = tk.StringVar(value=next(iter(MARK_FILTERS)))
+        mark_box = ttk.Combobox(bar, textvariable=self.mark_filter_var, values=list(MARK_FILTERS), state="readonly",
+                                width=16)
+        mark_box.pack(side="left")
+        mark_box.bind("<<ComboboxSelected>>", lambda e: self._refresh_list())
+
+        self.views = ttk.Frame(parent)
+        self.views.pack(side="top", fill="both", expand=True, padx=(4, 0), pady=(4, 0))
+        self.grid_view = ThumbnailGrid(self.views, on_open=self._open_chart_of, on_toggle=self._toggle_mark,
+                                       on_menu=self._on_grid_menu, columns=int(self.columns_var.get()))
+        frame = self.list_view = ttk.Frame(self.views)
+        frame.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(frame, columns=list(LIST_COLUMNS), show="headings", selectmode="browse")
         for column, (heading, width, anchor) in LIST_COLUMNS.items():
             self.tree.heading(column, text=heading, command=lambda c=column: self._on_heading(c))
@@ -394,6 +473,7 @@ class ScreeningFrame(ttk.Frame):
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_select())
+        self.tree.bind("<Button-1>", self._on_tree_click, add=True)
         self.tree.bind("<Double-1>", self._on_double_click)
         self.tree.bind("<Return>", lambda e: self.open_chart())
         bind_tree(self.tree, lambda e, code: popup_stock_menu(
@@ -424,6 +504,9 @@ class ScreeningFrame(ttk.Frame):
             messagebox.showinfo("fina_screening", "この市場の銘柄が、銘柄一覧にありません。", parent=self)
             return
         self.results, self.total, self.scanned = [], len(codes), condition_set
+        # 印とサムネイルは、その回の結果だけのもの。作っている途中のサムネイルも止める
+        self.marks, self.thumbs = {}, {}
+        self.thumb_cancel.set()
         self.cancel.clear()
         self._set_running(True)
         self._refresh_list()
@@ -482,8 +565,89 @@ class ScreeningFrame(ttk.Frame):
         self._show_description()
 
     def stop(self) -> None:
-        """実行中のスクリーニングを止める(ウィンドウを閉じるときに呼ぶ)。"""
+        """実行中のスクリーニングとサムネイルの作成を止める(ウィンドウを閉じるときに呼ぶ)。"""
         self.cancel.set()
+        self.thumb_cancel.set()
+
+    # ---- サムネイルの作成 ----
+
+    def _ensure_thumbnails(self) -> None:
+        """一覧に出している銘柄のうち、まだサムネイルがない銘柄の分を作り始める(先頭から MAX_THUMBNAILS 銘柄まで)。
+
+        作っている途中なら何もしない(作り終えたときに、もう一度ここを通る)。
+        """
+        if self.running or self.thumb_running:
+            return
+        items = [(code, j.signal_date) for code, j in list(self.shown.items())[:MAX_THUMBNAILS]
+                 if code not in self.thumbs]
+        if not items:
+            return
+        self.thumb_running = True
+        self.thumb_cancel.clear()
+        self.thumb_total, self.thumb_done = len(items), 0
+        self.progress.configure(maximum=len(items), value=0)
+        self.status_var.set(f"{self.summary}\nサムネイルを作成中: 0 / {len(items)} 銘柄")
+        threading.Thread(target=self._make_thumbnails, args=(items, self.thumb_style), daemon=True).start()
+        self.after(POLL_INTERVAL, self._poll_thumbnails)
+
+    def _make_thumbnails(self, items: list[tuple[str, pd.Timestamp]], style: ThumbnailStyle) -> None:
+        """サムネイルを作り、(コード, 場所) を thumb_queue に入れる(作成用のスレッドで動く)。
+
+        作ってあるもの(キャッシュ)はその場で返し、残りだけを複数のプロセスで作る。最後に None を入れる。
+        """
+        try:
+            missing = []
+            for code, signal_date in items:
+                path = cached_path(code, signal_date, style)
+                if path is not None and path.exists():
+                    self.thumb_queue.put((code, str(path)))
+                else:
+                    missing.append((code, signal_date))
+                if self.thumb_cancel.is_set():
+                    return
+            if missing:
+                with ProcessPoolExecutor(max_workers=min(WORKERS, len(missing))) as pool:
+                    for result in pool.map(partial(thumbnail_job, style), missing, chunksize=4):
+                        if self.thumb_cancel.is_set():
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            return
+                        self.thumb_queue.put(result)
+        except Exception:  # noqa: BLE001  プロセスを起動できないなど。画像なしのまま一覧は使える
+            pass
+        finally:
+            self.thumb_queue.put(None)
+
+    def _poll_thumbnails(self) -> None:
+        """作成用のスレッドから届いたサムネイルを、格子に差し替える。"""
+        finished = False
+        while True:
+            try:
+                item = self.thumb_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                finished = True
+                break
+            code, path = item
+            if self.thumb_cancel.is_set():
+                continue  # やり直したスクリーニングの前の結果
+            self.thumbs[code] = Path(path) if path else None
+            self.thumb_done += 1
+            self.grid_view.set_image(code, self.thumbs[code])
+        if not finished:
+            if not self.thumb_cancel.is_set():
+                self.progress.configure(value=self.thumb_done)
+                self.status_var.set(f"{self.summary}\nサムネイルを作成中: {self.thumb_done} / {self.thumb_total} 銘柄")
+            self.after(POLL_INTERVAL, self._poll_thumbnails)
+            return
+        self.thumb_running = False
+        if self.running:  # 新しいスクリーニングが始まっている(進み具合の表示はそちらに任せる)
+            return
+        if self.thumb_cancel.is_set():  # 止めた後に結果が変わっていれば、その分を作り直す
+            self.thumb_cancel.clear()
+        self.progress.configure(value=self.progress.cget("maximum"))
+        self.status_var.set(self.summary)
+        self._ensure_thumbnails()
 
     # ---- 結果の一覧の表示 ----
 
@@ -494,6 +658,8 @@ class ScreeningFrame(ttk.Frame):
         self.shown = {}
         self.note_var.set("")
         if self.running or self.scanned is None:
+            message = "スクリーニング中です。" if self.running else "条件を決めて「スクリーニング」を押してください。"
+            self.grid_view.set_items([], self.marks, message)
             return
 
         judged = [j for j in self.results if not j.error]
@@ -501,11 +667,16 @@ class ScreeningFrame(ttk.Frame):
         hits = [j for j in judged if j.matched]
         if self.latest_only_var.get():
             hits = [j for j in hits if j.date == latest]
+        matched_count = len(hits)
+        wanted = MARK_FILTERS[self.mark_filter_var.get()]
+        if wanted is not None:
+            hits = [j for j in hits if self.marks.get(j.code, set()) & wanted]
         hits.sort(key=self._sort_key, reverse=self.sort_reverse)
 
         for j in hits:
             self.shown[j.code] = j
             self.tree.insert("", "end", iid=j.code, values=(
+                *self._mark_values(j.code),
                 j.code,
                 self._listed_value(j.code, "銘柄名"),
                 "、".join(s.label for s in j.signals) or "(フィルターのみ)",
@@ -514,13 +685,38 @@ class ScreeningFrame(ttk.Frame):
                 "" if math.isnan(j.change) else f"{j.change:+.2f}%",
                 self._listed_value(j.code, "33業種区分"),
             ))
-        self.status_var.set(self._summary(len(hits), judged, latest))
+        self.summary = self._summary(matched_count, judged, latest)
+        if wanted is not None:
+            self.summary += f"\n印で絞り込み: {len(hits)} 銘柄を表示"
+        self.status_var.set(self.summary)
+
+        # サムネイルの格子も同じ銘柄・同じ順に並べる(作ってあれば画像も)
+        if latest is None:
+            message = "判定できた銘柄がありません。"
+        elif wanted is not None and matched_count:
+            message = "この印の付いた銘柄はありません。"
+        else:
+            message = "条件に合う銘柄はありませんでした(ヒット 0 件)。"
+        self.grid_view.set_items([self._thumb_item(j) for j in hits[:MAX_THUMBNAILS]], self.marks, message)
 
         # 選んでいた銘柄が残っていれば選び直し、なければ先頭の銘柄を選ぶ
         if hits:
             code = selected[0] if selected and selected[0] in self.shown else hits[0].code
             self.tree.selection_set(code)
             self.tree.see(code)
+        self._ensure_thumbnails()
+
+    def _thumb_item(self, j: Judgement) -> ThumbItem:
+        """サムネイルの格子の 1 銘柄(銘柄名・コード、点灯したシグナルと合図の日)。"""
+        signals = "、".join(s.label for s in j.signals) or "(フィルターのみ)"
+        return ThumbItem(j.code, f"{self._listed_value(j.code, '銘柄名')}({j.code})",
+                         f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}", self.thumbs.get(j.code))
+
+    def _mark_values(self, code: str) -> tuple[str, str, str]:
+        """一覧の印の列に出す文字(ハート・いいね・読み)。"""
+        on = self.marks.get(code, set())
+        trend = next((MARKS[m][0] for m in ("up", "down") if m in on), "")
+        return (MARKS["heart"][0] if "heart" in on else "", MARKS["like"][0] if "like" in on else "", trend)
 
     def _summary(self, hit_count: int, judged: list[Judgement], latest: pd.Timestamp | None) -> str:
         """結果のまとめ(該当した銘柄数や、判定できなかった銘柄数)。"""
@@ -547,6 +743,11 @@ class ScreeningFrame(ttk.Frame):
 
     def _sort_key(self, j: Judgement):
         column = self.sort_column
+        if column in MARK_COLUMNS:  # 印のある銘柄を先に(逆順で後に)。読みは 上げ・下げ・なし の順
+            on = self.marks.get(j.code, set())
+            if column == "trend":
+                return 2 if "up" in on else 1 if "down" in on else 0
+            return int(column in on)
         if column == "name":
             return self._listed_value(j.code, "銘柄名")
         if column == "industry":
@@ -561,9 +762,103 @@ class ScreeningFrame(ttk.Frame):
 
     def _on_heading(self, column: str):
         """見出しのクリックで並べ替える。同じ見出しをもう一度クリックすると逆順。"""
-        self.sort_reverse = column == self.sort_column and not self.sort_reverse
+        if column == self.sort_column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_reverse = column in MARK_COLUMNS  # 印の列は、最初のクリックで印のある銘柄を先にする
         self.sort_column = column
         self._refresh_list()
+
+    # ---- 印 ----
+
+    def _toggle_mark(self, code: str, mark: str) -> None:
+        """印を付け外しする。ハート・いいねは別々に。上げ・下げはどちらか 1 つ(同じ印をもう一度押すと外れる)。
+
+        一覧の印の列とサムネイルの格子の両方に、すぐに反映する。
+        """
+        if code not in self.shown:
+            return
+        on = self.marks.setdefault(code, set())
+        if mark in on:
+            on.discard(mark)
+        else:
+            on.add(mark)
+            if mark in ("up", "down"):
+                on.discard("down" if mark == "up" else "up")
+        values = self._mark_values(code)
+        for column, value in zip(MARK_COLUMNS, values):
+            self.tree.set(code, column, value)
+        self.grid_view.update_marks(code)
+
+    def _on_tree_click(self, event):
+        """一覧の印の列のクリックで、その印を付け外しする(読みの列は 上げ → 下げ → なし の順に回す)。"""
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        code = self.tree.identify_row(event.y)
+        column = self._column_at(event.x)
+        if not code or column not in MARK_COLUMNS:
+            return
+        mark = MARK_COLUMNS[column]
+        if mark is None:
+            on = self.marks.get(code, set())
+            mark = "down" if "up" in on else "down" if "down" in on else "up"
+        self._toggle_mark(code, mark)
+
+    def _column_at(self, x: int) -> str | None:
+        """一覧の x の位置の列の名前。"""
+        column = self.tree.identify_column(x)  # "#1" の形
+        try:
+            return self.tree["columns"][int(column.removeprefix("#")) - 1]
+        except (ValueError, IndexError):
+            return None
+
+    def _add_hearts_to_watchlist(self):
+        """ハートの付いた銘柄(一覧に出している銘柄のうち)を、ウォッチリストのグループに足す。"""
+        codes = [code for code in self.tree.get_children() if "heart" in self.marks.get(code, set())]
+        if not codes:
+            self.status_var.set("ハートの付いた銘柄がありません。")
+            return
+        message = add_to_watchlist(self, codes, "fina_screening")
+        if message:
+            self.status_var.set(message)
+
+    # ---- 表示の切り替え(リスト・サムネイル) ----
+
+    def _show_view(self) -> None:
+        if self.view_var.get() == VIEWS[1]:
+            self.list_view.pack_forget()
+            self.grid_view.pack(fill="both", expand=True)
+            selected = self.tree.selection()
+            self.grid_view.select(selected[0] if selected else None)
+        else:
+            self.grid_view.pack_forget()
+            self.list_view.pack(fill="both", expand=True)
+
+    def _on_columns(self) -> None:
+        """サムネイルの列数を変え、全体設定(settings.json)に保存する。"""
+        columns = int(self.columns_var.get())
+        self.grid_view.set_columns(columns)
+        try:
+            update_settings(thumbnail_columns=columns)
+        except OSError as e:
+            self.status_var.set(f"列数を settings.json に保存できません: {e}")
+
+    def _open_chart_of(self, code: str) -> None:
+        """サムネイルの画像・「チャートへ」から、その銘柄のチャートを開く(一覧のダブルクリックと同じ)。"""
+        if code not in self.shown:
+            return
+        self.tree.selection_set(code)
+        self.tree.see(code)
+        self.open_chart()
+
+    def _on_grid_menu(self, event, code: str) -> None:
+        """サムネイルの右クリック。一覧と同じメニューを出す。"""
+        if code not in self.shown:
+            return
+        self.tree.selection_set(code)
+        self.tree.see(code)
+        popup_stock_menu(event.widget, event, codes=[code], app_name="fina_screening", open_chart=self.open_chart,
+                         on_message=self.status_var.set)
 
     def _add_to_watchlist(self, everything: bool):
         """選んだ銘柄(everything なら一覧の全銘柄)を、ウォッチリストのグループに足す。"""
@@ -598,11 +893,13 @@ class ScreeningFrame(ttk.Frame):
         j = self.shown[code]
         lines = [f"【{s.label}】 {s.date:%Y-%m-%d} {s.note}".rstrip() for s in j.signals] + list(j.reasons)
         self.note_var.set("\n".join(lines))
+        self.grid_view.select(code, see=self.view_var.get() == VIEWS[1])
         if self.chart_window is not None:  # チャートを開いている間は、選んだ銘柄に合わせる
             self._show_chart(code)
 
     def _on_double_click(self, event):
-        if self.tree.identify_region(event.x, event.y) == "cell":  # 見出しのダブルクリックは並べ替えだけ
+        # 見出しのダブルクリックは並べ替えだけ。印の列のダブルクリックは印の付け外し(2 回)だけ
+        if self.tree.identify_region(event.x, event.y) == "cell" and self._column_at(event.x) not in MARK_COLUMNS:
             self.open_chart()
 
     def open_chart(self) -> None:

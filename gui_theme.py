@@ -112,6 +112,8 @@ def apply_theme(root: tk.Tk) -> None:
     # カード(白い面)
     style.configure("Card.TFrame", background=CARD, relief="solid", borderwidth=1, bordercolor=BORDER)
     style.configure("CardInner.TFrame", background=CARD)
+    # 選んでいるカード(スクリーニングのサムネイル一覧など)。枠をアクセント色にする
+    style.configure("SelectedCard.TFrame", background=ACCENT_LIGHT, relief="solid", borderwidth=1, bordercolor=ACCENT)
     style.configure("Card.TLabel", background=CARD)
     style.configure("CardHeading.TLabel", background=CARD, font=font["heading"])
     style.configure("CardMuted.TLabel", background=CARD, foreground=TEXT_MUTED, font=font["small"])
