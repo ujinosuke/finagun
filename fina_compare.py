@@ -95,8 +95,7 @@ from core_compare import (
     FinancialsCache, TechMetrics, aligned_years, benchmark_label, beta, cagr, correlation_matrix, drop_glitches,
     fetch_financials, growth, indexed, technical_metrics,
 )
-from core_asset import ASSET_PATH, AssetClass, AssetStore, build_ledger
-from core_asset_value import PriceBook, value_all
+from core_asset_value import HoldingInfo, asset_mtime, load_holdings
 from core_gather import BASE_DIR, csv_path_for, load_saved
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
@@ -417,50 +416,8 @@ def oku(value: float | None) -> float | None:
 
 # ---- 保有資産(資産管理の保有から作る) ----
 
-@dataclass(frozen=True)
-class HoldingInfo:
-    """保有資産の 1 銘柄(全証券会社・口座の合計)。"""
-    quantity: float
-    value: float | None    # 評価額(円)。株価データがなければ None
-    cost: float            # 取得原価(円)
-    weight: float | None   # 構成比(%)
-
-    @property
-    def unrealized_pct(self) -> float | None:
-        if self.value is None or not self.cost:
-            return None
-        return (self.value - self.cost) / self.cost * 100
-
-
-def load_holdings() -> dict[str, HoldingInfo]:
-    """asset.json から、今保有している日本株を評価額の大きい順に返す(コード -> 保有)。なければ空。"""
-    store = AssetStore(ASSET_PATH)
-    try:
-        store.load()
-    except (OSError, ValueError):
-        return {}
-    ledger = build_ledger(store.trades, store.instruments)
-    merged: dict[str, list] = {}  # コード -> [保有数、評価額(None あり)、取得原価]
-    for v in value_all(ledger, store.instruments, PriceBook()):
-        if v.instrument.asset_class != AssetClass.JP_STOCK or v.holding.quantity <= 0:
-            continue
-        item = merged.setdefault(v.instrument.code, [0.0, 0.0, 0.0])
-        item[0] += v.holding.quantity
-        item[1] = None if item[1] is None or v.value_jpy is None else item[1] + v.value_jpy
-        item[2] += v.cost_jpy
-    total = sum(value for _, value, _ in merged.values() if value is not None)
-    ordered = sorted(merged.items(), key=lambda kv: -(kv[1][1] or 0))
-    return {
-        code: HoldingInfo(quantity, value, cost, value / total * 100 if value is not None and total else None)
-        for code, (quantity, value, cost) in ordered
-    }
-
-
-def asset_mtime() -> float | None:
-    try:
-        return ASSET_PATH.stat().st_mtime
-    except OSError:
-        return None
+# 保有資産の銘柄(HoldingInfo・load_holdings・asset_mtime)は core_asset_value.py にある
+# (ウォッチリストの「保有一覧」と共通)
 
 
 # ---- 保存(compare.json) ----

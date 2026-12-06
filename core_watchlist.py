@@ -30,7 +30,9 @@ from core_gather import BASE_DIR
 WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 FORMAT_VERSION = 1
 DEFAULT_GROUP = "ウォッチリスト"  # グループが 1 つもないときに作るグループの名前
-RESERVED_NAMES = ("保有資産",)    # 銘柄比較の固定のグループの名前(ここでは作れない)
+HOLDINGS_LIST = "保有一覧"         # ウォッチリストの固定のグループ(資産管理の保有から自動で作る。保存しない)
+# 固定のグループの名前(ここでは作れない)。先頭は銘柄比較の「保有資産」(fina_compare.py が RESERVED_NAMES[0] を使う)
+RESERVED_NAMES = ("保有資産", HOLDINGS_LIST)
 MARK_NAMES = ("heart", "like", "up", "down")  # 保存できる印の名前(gui_thumbgrid.MARKS と同じ)
 
 
@@ -122,7 +124,7 @@ def name_error(name: str, groups: list[dict]) -> str | None:
     if not name:
         return "グループの名前を入れてください。"
     if name in RESERVED_NAMES:
-        return f"「{name}」は銘柄比較の固定のグループの名前なので、使えません。"
+        return f"「{name}」は固定のグループ(保有から自動で作るグループ)の名前なので、使えません。"
     if any(g["name"] == name for g in groups):
         return f"「{name}」という名前のグループは、すでにあります。"
     return None

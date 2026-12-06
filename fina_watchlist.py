@@ -8,6 +8,11 @@
 (同時に開いているときは、ウィンドウに戻ってきたときに読み直す)。
 「保有資産」は銘柄比較の固定のグループの名前なので、ここでは作れない。
 
+一番上の「保有一覧」は固定のグループで、資産管理(asset.json)で今保有している日本株が、評価額の大きい順に
+自動で入る(watchlist.json には保存しない)。名前変更・削除・銘柄の追加・削除・並べ替えはできない
+(銘柄は資産管理で取引を入れると変わる)。資産管理で保有が変わったら、自動で作り直す
+(ウィンドウに戻ってきたとき・数秒ごとに asset.json の更新を確かめる)。
+
 登録した内容は、ルートディレクトリの watchlist.json に保存し、次回の起動時に自動で読み込む。
 チャートの表示と図形は、どのプログラムから開いても同じになるよう、銘柄ごとに charts フォルダに保存する
 (gui_chart.py。前の版で watchlist.json に入っていた図形は、起動時に charts へ引き継ぐ)。
@@ -22,7 +27,7 @@
     python fina_watchlist.py 7203    # 指定した銘柄を選んだ状態で起動(登録していなければチャートだけ)
 
 操作:
-    グループ        上の欄で選ぶ。「新規」「名前変更」「削除」ボタンで編集する
+    グループ        上の欄で選ぶ。「新規」「名前変更」「削除」ボタンで編集する(保有一覧は編集できない)
     銘柄の登録      「銘柄の追加」欄に銘柄コードまたは銘柄名の一部を入力すると、候補が出る。
                     上下キーで選んで Enter、または候補をダブルクリックで、選択中のグループに登録する。
                     空白で区切ると、すべての語を含む銘柄に絞り込む。
@@ -55,10 +60,11 @@ from core_chartstore import migrate_drawings
 from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, load_settings, update_settings
 from core_thumbnails import current_style
+from core_asset_value import asset_mtime, load_holdings
 from core_gather import csv_path_for, load_saved
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
-    WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
+    HOLDINGS_LIST, WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
     parse_groups, parse_marks, read_watchlist, remove_codes, rename_group, set_marks, watchlist_mtime,
     write_selected,
 )
@@ -69,6 +75,8 @@ from gui_widgets import StockSearchBox
 LIST_WIDTH = 400      # 一覧の最初の幅(ピクセル)
 MODES = ("個別", "グループ")  # 右側の表示(チャート 1 銘柄 / グループのサムネイル)
 GRID_MARKS = ("heart", "up", "down")  # グループの表示で出す印(いいね は出さない)
+HOLDINGS_CHECK_MS = 5000  # 保有一覧のために asset.json の更新を確かめる間隔(ミリ秒)
+HOLDINGS_NOTE = "保有一覧の銘柄は、資産管理の保有から自動で作られます({}は資産管理で行います)。"
 
 # 一覧の列(列の名前 -> (見出し、幅、文字の寄せ方))
 LIST_COLUMNS = {
@@ -106,8 +114,11 @@ class WatchlistFrame(ttk.Frame):
     def __init__(self, master, data: dict):
         super().__init__(master)
         self.listed = load_listed()
-        self.groups = parse_groups(data.get("groups"))
-        self.group_index = 0
+        # 保有一覧(固定のグループ)の銘柄。資産管理の保有から作る(評価額の大きい順)
+        self.asset_mtime = asset_mtime()
+        self.holding_codes: list[str] = list(load_holdings())
+        self.groups = self._with_holdings(parse_groups(data.get("groups")))
+        self.group_index = 1  # 前回の選択がなければ、保有一覧の次(保存しているグループの先頭)
         self.quotes: dict[str, tuple[str, str]] = {}  # コード -> (終値、前日比) の表示
         # 銘柄の印(コード -> {heart / up / down})。watchlist.json の marks に保存する。
         # サムネイルの格子と同じ辞書を使うので、入れ替えずに中身を変える
@@ -145,11 +156,22 @@ class WatchlistFrame(ttk.Frame):
         self._refresh_stocks(select=selected.get("code"))
         # 他のプログラムでグループや銘柄を変えたら、戻ってきたときに読み直す
         master.winfo_toplevel().bind("<FocusIn>", lambda e: self._reload_if_changed(), add="+")
+        # 資産管理で保有が変わったら、保有一覧を作り直す(開いたままでも、数秒ごとに確かめる)
+        self.after(HOLDINGS_CHECK_MS, self._watch_holdings)
 
     @property
     def group(self) -> dict:
         """選択中のグループ。"""
         return self.groups[self.group_index]
+
+    @property
+    def is_holdings(self) -> bool:
+        """保有一覧(固定のグループ)を選んでいるか。"""
+        return self.group["name"] == HOLDINGS_LIST
+
+    def _with_holdings(self, groups: list[dict]) -> list[dict]:
+        """保存しているグループの前に、保有一覧(固定のグループ)を足す。"""
+        return [{"name": HOLDINGS_LIST, "codes": list(self.holding_codes)}, *groups]
 
     # ---- 画面の組み立て ----
 
@@ -160,8 +182,12 @@ class WatchlistFrame(ttk.Frame):
         self.group_box = ttk.Combobox(bar, state="readonly", width=14)
         self.group_box.pack(side="left", fill="x", expand=True, padx=(4, 4))
         self.group_box.bind("<<ComboboxSelected>>", lambda e: self._on_group_selected())
+        self.edit_buttons = []  # 保有一覧では使えないボタン(名前変更・削除・↑・↓・銘柄の削除)
         for text, command in (("新規", self.new_group), ("名前変更", self.rename_group), ("削除", self.delete_group)):
-            ttk.Button(bar, text=text, width=len(text) * 2 + 1, command=command).pack(side="left", padx=(0, 2))
+            button = ttk.Button(bar, text=text, width=len(text) * 2 + 1, command=command)
+            button.pack(side="left", padx=(0, 2))
+            if text != "新規":
+                self.edit_buttons.append(button)
 
     def _build_mode_bar(self, parent):
         """右側の表示(個別・グループ)と、グループの表示の列数。"""
@@ -196,9 +222,13 @@ class WatchlistFrame(ttk.Frame):
         )
         bar = ttk.Frame(parent)
         bar.pack(side="bottom", fill="x", padx=4, pady=(4, 0))
-        ttk.Button(bar, text="↑", width=3, command=lambda: self.move_stock(-1)).pack(side="left")
-        ttk.Button(bar, text="↓", width=3, command=lambda: self.move_stock(1)).pack(side="left", padx=(2, 0))
-        ttk.Button(bar, text="削除", width=5, command=self.remove_stock).pack(side="right")
+        up = ttk.Button(bar, text="↑", width=3, command=lambda: self.move_stock(-1))
+        up.pack(side="left")
+        down = ttk.Button(bar, text="↓", width=3, command=lambda: self.move_stock(1))
+        down.pack(side="left", padx=(2, 0))
+        remove = ttk.Button(bar, text="削除", width=5, command=self.remove_stock)
+        remove.pack(side="right")
+        self.edit_buttons += [up, down, remove]
 
         self.list_frame = frame = ttk.Frame(parent)
         frame.pack(side="top", fill="both", expand=True, padx=(4, 0), pady=(6, 0))
@@ -218,10 +248,11 @@ class WatchlistFrame(ttk.Frame):
         """銘柄の右クリックのメニュー。チャートは右に出しているので「チャートを開く」はグレー。"""
         codes = self.group["codes"]
         i = codes.index(code) if code in codes else -1
+        editable = not self.is_holdings  # 保有一覧は並べ替え・削除ができない
         popup_stock_menu(self.tree, event, codes=[code], app_name="fina_watchlist", chart_note=SHOWING, actions=[
-            MenuAction("上へ", lambda: self.move_stock(-1), enabled=i > 0),
-            MenuAction("下へ", lambda: self.move_stock(1), enabled=0 <= i < len(codes) - 1),
-            MenuAction("グループから削除", self.remove_stock),
+            MenuAction("上へ", lambda: self.move_stock(-1), enabled=editable and i > 0),
+            MenuAction("下へ", lambda: self.move_stock(1), enabled=editable and 0 <= i < len(codes) - 1),
+            MenuAction("グループから削除", self.remove_stock, enabled=editable),
         ], on_message=self.status_var.set)
 
     # ---- 保存 ----
@@ -254,7 +285,7 @@ class WatchlistFrame(ttk.Frame):
             messagebox.showerror("fina_watchlist", f"{WATCHLIST_PATH.name} に保存できません。\n{e}", parent=self)
             return False
         self.saved_mtime = watchlist_mtime()
-        self._set_groups(groups, group or self.group["name"], select)
+        self._set_groups(self._with_holdings(groups), group or self.group["name"], select)
         return True
 
     def _set_groups(self, groups: list[dict], name: str, select: str | None) -> None:
@@ -267,12 +298,13 @@ class WatchlistFrame(ttk.Frame):
         self._refresh_stocks(select=select)
 
     def _reload_if_changed(self) -> None:
-        """他のプログラムが watchlist.json を変えていたら、読み直して表示し直す。"""
+        """他のプログラムが watchlist.json を変えていたら、読み直して表示し直す。保有一覧も確かめる。"""
+        self._reload_holdings_if_changed()
         mtime = watchlist_mtime()
         if mtime == self.saved_mtime:
             return
         try:
-            groups = load_groups()
+            groups = self._with_holdings(load_groups())
         except (OSError, ValueError):
             return  # 読めないときは、今の表示のまま(次に戻ってきたときにもう一度試す)
         self.saved_mtime = mtime
@@ -287,11 +319,33 @@ class WatchlistFrame(ttk.Frame):
         selected = self.tree.selection()
         self._set_groups(groups, self.group["name"], selected[0] if selected else None)
 
+    def _watch_holdings(self) -> None:
+        """数秒ごとに、資産管理で保有が変わったかを確かめる。"""
+        self._reload_holdings_if_changed()
+        self.after(HOLDINGS_CHECK_MS, self._watch_holdings)
+
+    def _reload_holdings_if_changed(self) -> None:
+        """asset.json が変わっていたら、保有一覧の銘柄を作り直す(資産管理で取引を入れたとき)。"""
+        mtime = asset_mtime()
+        if mtime == self.asset_mtime:
+            return
+        self.asset_mtime = mtime
+        codes = list(load_holdings())
+        if codes == self.holding_codes:
+            return
+        self.holding_codes = codes
+        self.groups[0]["codes"] = list(codes)
+        if self.is_holdings:
+            selected = self.tree.selection()
+            self._refresh_stocks(select=selected[0] if selected else None)
+
     # ---- グループ ----
 
     def _refresh_groups(self):
         self.group_box.configure(values=[group["name"] for group in self.groups])
         self.group_box.current(self.group_index)
+        for button in self.edit_buttons:  # 保有一覧は名前変更・削除・並べ替え・銘柄の削除ができない
+            button.state(["disabled"] if self.is_holdings else ["!disabled"])
 
     def _on_group_selected(self):
         self.group_index = self.group_box.current()
@@ -319,6 +373,9 @@ class WatchlistFrame(ttk.Frame):
 
     def rename_group(self) -> None:
         """選択中のグループの名前を変える。"""
+        if self.is_holdings:
+            self.status_var.set("保有一覧は固定のグループなので、名前を変えられません。")
+            return
         name = self._ask_group_name("グループの名前変更", self.group["name"])
         selected = self.tree.selection()
         if name is not None and self._apply(rename_group, self.group["name"], name, group=name,
@@ -327,6 +384,9 @@ class WatchlistFrame(ttk.Frame):
 
     def delete_group(self) -> None:
         """選択中のグループを消す。最後の 1 つを消したときは、空のグループを作り直す。"""
+        if self.is_holdings:
+            self.status_var.set("保有一覧は固定のグループなので、削除できません。")
+            return
         group = self.group
         if group["codes"] and not messagebox.askyesno(
             "fina_watchlist",
@@ -354,6 +414,9 @@ class WatchlistFrame(ttk.Frame):
 
     def add_stock(self, code: str) -> None:
         """銘柄を選択中のグループに登録して選ぶ。登録済みなら選ぶだけ。"""
+        if self.is_holdings and code not in self.group["codes"]:
+            self.status_var.set(HOLDINGS_NOTE.format("追加"))
+            return
         added = code not in self.group["codes"]
         if added and not self._apply(add_codes, self.group["name"], [code], select=code):
             return
@@ -364,6 +427,9 @@ class WatchlistFrame(ttk.Frame):
 
     def remove_stock(self) -> None:
         """選択中の銘柄を、選択中のグループから外す。次の銘柄(なければ前の銘柄)を選ぶ。"""
+        if self.is_holdings:
+            self.status_var.set(HOLDINGS_NOTE.format("削除"))
+            return
         selected = self.tree.selection()
         if not selected:
             return
@@ -376,6 +442,9 @@ class WatchlistFrame(ttk.Frame):
 
     def move_stock(self, step: int) -> None:
         """選択中の銘柄を、一覧の中で上(step=-1)または下(step=1)に動かす。"""
+        if self.is_holdings:
+            self.status_var.set("保有一覧は、評価額の大きい順に並びます(並べ替えはできません)。")
+            return
         selected = self.tree.selection()
         if not selected:
             return
@@ -413,9 +482,12 @@ class WatchlistFrame(ttk.Frame):
         codes = self.group["codes"]
         for code in codes:
             self.tree.insert("", "end", iid=code, values=(code, self._stock_name(code), *self._quote(code)))
-        self.status_var.set(
-            "" if codes else "「銘柄の追加」欄に銘柄コードまたは銘柄名を入力して、銘柄を登録してください。",
-        )
+        if codes:
+            self.status_var.set("")
+        elif self.is_holdings:
+            self.status_var.set("保有している日本株がありません。資産管理で取引を登録すると、ここに出ます。")
+        else:
+            self.status_var.set("「銘柄の追加」欄に銘柄コードまたは銘柄名を入力して、銘柄を登録してください。")
         if self.mode_var.get() == MODES[1]:
             self._refresh_grid()
         if codes:
