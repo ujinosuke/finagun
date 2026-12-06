@@ -60,3 +60,6 @@ cache/
 # PICO との会話
 pico_*
 pico_doc/
+
+# VS Code のワークスペース(個人用)
+*.code-workspace

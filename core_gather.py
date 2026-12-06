@@ -113,7 +113,7 @@ def latest_listed_stocks_csv() -> Path:
     if not csv_files:
         raise FileNotFoundError(
             f"銘柄一覧の CSV がありません: {LISTED_STOCKS_DIR}"
-            "(先に core_listup_stocks.py を実行してください)"
+            "(JPX の data_j.xlsx を置いてください)"
         )
     return csv_files[-1]
 
@@ -415,6 +415,10 @@ def main() -> int:
     if len(sys.argv) > 1:
         codes = [code.upper().removesuffix(".T") for code in sys.argv[1:]]
     else:
+        # listed_stocks に新しい月の data_j.xlsx が置かれていれば、先に銘柄一覧の CSV を作る
+        import core_listup_stocks
+        for result in core_listup_stocks.update_listed():
+            print(result.message())
         listed_csv = latest_listed_stocks_csv()
         codes = listed_codes(listed_csv)
         print(f"{listed_csv.name} に載っている {len(codes)} 銘柄を取得します")

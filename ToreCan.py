@@ -13,7 +13,9 @@
                     起動したとき、今日の資産の記録(スナップショット)がまだなければ 1 件足す
     株価データ      最終日・収録銘柄数と、最新かどうか。「データを更新」で core_gather.py と同じ取得・更新を、
                     このホームの中で行う(進み具合を出し、100 銘柄の切れ目で中止できる)
-    銘柄一覧        最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する
+    銘柄一覧        最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
+                    listed_stocks に JPX の data_j.xlsx が置かれていれば、ホームを開いたとき(株価データを
+                    調べるとき)に、その「日付」の年月の CSV(T2611.csv など)を自動で作る
     ヒートマップ    四角の大きさ = 評価額、色 = 前日比(または含み損益率)。業種ごとにまとめる。
                     ダブルクリックでその銘柄のチャートを開く
     設定            全プログラム共通の設定(settings.json): 色の決まり(海外式・日本式)、ベンチマーク、
@@ -42,6 +44,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import core_gather
+import core_listup_stocks
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
@@ -292,6 +295,8 @@ class DataCard:
 
         def work():
             try:
+                # 新しい月の data_j.xlsx が置かれていれば、先に銘柄一覧の CSV を作る
+                self.queue.put(("listed", core_listup_stocks.update_listed()))
                 self.queue.put(("status", core_gather.data_status()))
             except Exception as e:  # noqa: BLE001  調べられなくても、画面は動かし続ける
                 self.queue.put(("status_error", f"{type(e).__name__}: {e}"))
@@ -374,7 +379,9 @@ class DataCard:
             except queue.Empty:
                 return
             kind = message[0]
-            if kind == "status":
+            if kind == "listed":
+                self.home.listed_card.set_convert_results(message[1])
+            elif kind == "status":
                 self.checking = False
                 self._show_status(message[1])
             elif kind == "status_error":
@@ -429,6 +436,7 @@ class ListedCard:
         self.home = home
         self.card, header, body = make_card(parent, "銘柄一覧", "listed")
         self.listed_var, self.note_var = tk.StringVar(value="―"), tk.StringVar()
+        self.convert_note = ""  # 銘柄一覧の CSV を自動で作った(作れなかった)ときの知らせ
         ttk.Label(body, textvariable=self.listed_var, style="Card.TLabel", font=fonts(parent)["body_bold"]).pack(
             side="top", anchor="w")
         ttk.Label(body, textvariable=self.note_var, style="CardWarning.TLabel", wraplength=260,
@@ -438,16 +446,29 @@ class ListedCard:
         ttk.Button(body, text="更新の手順", command=lambda: ListedGuideDialog(home)).pack(
             side="top", anchor="w", pady=(PAD2, 0))
 
+    def set_convert_results(self, results: list[core_listup_stocks.ConvertResult]) -> None:
+        """data_j.xlsx から CSV を作った・作れなかったことを、カードに出す(次の show で表示)。
+
+        変換するものがなかった(results が空の)ときは、前の知らせを残す。
+        """
+        if not results:
+            return
+        notes = [f"{r.excel.name} から {r.csv.name} を作りました。" for r in results if r.created]
+        notes += [f"{r.excel.name} を変換できません: {r.error}" for r in results if r.error]
+        self.convert_note = "\n".join(notes)
+
     def show(self, name: str | None) -> None:
         if name is None:
             self.listed_var.set("銘柄一覧がありません")
-            self.note_var.set("「更新の手順」を見て、銘柄一覧を用意してください。")
+            self.note_var.set("\n".join(filter(None, [
+                self.convert_note, "「更新の手順」を見て、銘柄一覧を用意してください。"])))
             return
         month = core_gather.listed_month(name)
         self.listed_var.set(f"{month[0]}年{month[1]}月版({name})" if month else name)
         today = date.today()
         previous = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
-        self.note_var.set(f"{previous[0]}年{previous[1]}月版が出ています。" if month and month < previous else "")
+        stale = f"{previous[0]}年{previous[1]}月版が出ています。" if month and month < previous else ""
+        self.note_var.set("\n".join(filter(None, [self.convert_note, stale])))
 
 
 class ListedGuideDialog(tk.Toplevel):
@@ -459,19 +480,17 @@ class ListedGuideDialog(tk.Toplevel):
         self.title("銘柄一覧の更新")
         self.transient(home.winfo_toplevel())
         self.resizable(False, False)
-        today = date.today()
-        year, month = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
-        name = f"T{year % 100:02d}{month:02d}"
         folder = core_gather.LISTED_STOCKS_DIR
         frame = ttk.Frame(self, padding=PAD2)
         frame.pack(fill="both", expand=True)
         steps = [
             "銘柄一覧は毎月、JPX が前月末時点の「東証上場銘柄一覧」を公開します。",
             "",
-            "1. JPX の「東証上場銘柄一覧」のページを開き、Excel ファイル(data_j.xls)を保存します。",
-            f"2. 保存したファイルを、次の名前で銘柄一覧のフォルダに置きます: {name}.xls",
+            "1. JPX の「東証上場銘柄一覧」のページを開き、Excel ファイル(data_j.xlsx)を保存します。",
+            "2. 保存したファイルを、名前を変えずに銘柄一覧のフォルダに置きます(前の月の data_j.xlsx は上書き)。",
             f"     フォルダ: {folder}",
-            "3. 「CSV に変換」を押します(core_listup_stocks.py と同じ処理)。",
+            "3. 「CSV に変換」を押します。ファイルの「日付」の列から年月を読み取り、T2611.csv のような",
+            "     名前の銘柄一覧を作ります(ホームを開いたときや、データを更新するときにも自動で変換します)。",
             "4. 銘柄一覧が変わると取得する銘柄が増減するので、続けて「データを更新」を押します。",
         ]
         ttk.Label(frame, text="\n".join(steps), justify="left").pack(side="top", anchor="w")
@@ -496,26 +515,18 @@ class ListedGuideDialog(tk.Toplevel):
             webbrowser.open(folder.as_uri())
 
     def _convert(self):
-        """銘柄一覧の Excel ファイルのうち、CSV がまだないものを変換する。"""
-        import core_listup_stocks
-
+        """銘柄一覧の Excel ファイル(data_j.xlsx など)を、「日付」の年月の CSV に変換する(既にある年月は飛ばす)。"""
         folder = core_listup_stocks.LISTED_STOCKS_DIR
         if not folder.is_dir():
             self.result_var.set(f"フォルダがありません: {folder}")
             return
-        targets = [p for p in core_listup_stocks.find_excel_files([]) if not p.with_suffix(".csv").exists()]
-        if not targets:
-            self.result_var.set("変換する Excel ファイルがありません(CSV が既にあるものは変換しません)。")
+        names = [p.name for p in core_listup_stocks.find_excel_files()]
+        if not names:
+            self.result_var.set("Excel ファイルがありません。JPX の data_j.xlsx をフォルダに置いてください。")
             return
-        results = []
-        for path in targets:
-            try:
-                results.append(f"[完了] {path.name} -> {core_listup_stocks.convert_to_csv(path).name}")
-            except ImportError as e:  # 旧形式の .xls には xlrd が必要
-                results.append(f"[失敗] {path.name}: {e}(旧形式の .xls には pip install xlrd が必要です)")
-            except (OSError, ValueError) as e:
-                results.append(f"[失敗] {path.name}: {e}")
-        self.result_var.set("\n".join(results))
+        results = core_listup_stocks.update_listed(names)  # ボタンのときは全ファイルを確かめる
+        self.result_var.set("\n".join(r.message() for r in results))
+        self.home.listed_card.set_convert_results(results)
         self.home.data_card.check_status()
 
 
