@@ -9,8 +9,11 @@ stock_database の銘柄別 CSV(日足)と、listed_stocks の銘柄一覧を読
 提供するツール:
     get_stock_price   銘柄の最新の終値・前日比・出来高
     get_price_history 直近 N 営業日の日足(古い順)
-    search_stock      銘柄名・コードの一部で銘柄を探す
-    get_data_status   データ全体の最終日と収録銘柄数
+    search_stock      銘柄名・コードの一部で銘柄を探す(東証と米国)
+    get_data_status   データ全体の最終日と収録銘柄数(東証と米国)
+
+東証の銘柄は "7716"、米国株・米国指数は "U_AAPL"・"U_GSPC" の形(core_markets.py の銘柄キー)。
+米国は "AAPL"・"^GSPC"・"BRK.B" の形でも受け付ける(同じ形の東証のコードに株価データがあれば東証を優先)。
 
 注意: stdio では標準出力が MCP のやり取り専用になる。ログや確認用の出力は必ず標準エラーに出す
 (print を書かない。読み込む部品が print しても混ざらないよう、ツールの中では標準出力を標準エラーへ回す)。
@@ -29,7 +32,7 @@ import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
 from core_gather import STOCK_DATABASE_DIR, csv_path_for, data_status, latest_listed_stocks_csv, load_saved
-from core_markets import US, market_of, parse_code
+from core_markets import JP, US, display_code, is_index, market_of, parse_code
 from core_settings import __version__
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
 
@@ -46,8 +49,11 @@ server = MCPServer(
     name="ToreCan",
     version=__version__,
     instructions=(
-        "ToreCan に保存してある日本株の日足データ(終値などは株式分割を調整済み)を読み取るサーバーです。"
-        "数字にはいつの値かを表す日付が付いています。最新のデータの日付は get_data_status で確かめられます。"
+        "ToreCan に保存してある日足データ(終値などは株式分割を調整済み)を読み取るサーバーです。"
+        "対象は東証の銘柄(コード例 7716)と、米国株(S&P 500・Nasdaq-100 の構成銘柄。コード例 U_AAPL)・"
+        "米国の主な指数(U_GSPC = ^GSPC、U_IXIC、U_DJI、U_SOX、U_VIX)です。米国は AAPL・^GSPC の形でも指定できます。"
+        "銘柄が分からないときは search_stock で探してください。価格の通貨は結果の currency(JPY・USD。指数は null)です。"
+        "数字にはいつの値かを表す日付が付いています。最新のデータの日付は get_data_status で確かめられます(市場ごと)。"
     ),
 )
 
@@ -77,6 +83,8 @@ def normalize_code(code: str) -> str:
     """入力された銘柄コードをそろえる(全角→半角、小文字→大文字、"7716.T" や "T7716" の形も受け付ける)。
 
     米国株・米国指数は "U_AAPL"・"U_BRK-B"・"^GSPC" の形で受け付ける(core_markets.py の銘柄キーにする)。
+    U_ のない "AAPL"・"BRK.B" は、同じ形の東証のコードに株価データがなく、米国にあれば米国の銘柄とみなす
+    (画面の銘柄の入力と同じ。core_gather.resolve_code)。
     """
     text = unicodedata.normalize("NFKC", str(code)).strip().upper()
     if text.startswith(("U_", "^")):
@@ -84,12 +92,23 @@ def normalize_code(code: str) -> str:
         if not US_CODE_PATTERN.fullmatch(key):
             raise ToolFailure(f"米国の銘柄の形が正しくありません: {code!r}(例: U_AAPL、U_BRK-B、^GSPC)")
         return key
-    text = text.removesuffix(".T")
-    if len(text) == 5 and text.startswith("T") and CODE_PATTERN.fullmatch(text[1:]):
-        text = text[1:]
-    if not CODE_PATTERN.fullmatch(text):
-        raise ToolFailure(f"銘柄コードの形が正しくありません: {code!r}(例: 7716、130A)")
-    return text
+    jp = text.removesuffix(".T")
+    if len(jp) == 5 and jp.startswith("T") and CODE_PATTERN.fullmatch(jp[1:]):
+        jp = jp[1:]
+    is_jp_form = bool(CODE_PATTERN.fullmatch(jp))
+    if is_jp_form and csv_path_for(jp).exists():
+        return jp
+    us = parse_code(f"U_{text}")  # AAPL・BRK.B -> U_AAPL・U_BRK-B
+    if US_CODE_PATTERN.fullmatch(us) and csv_path_for(us).exists():
+        return us
+    if is_jp_form:
+        return jp  # 株価データがないことは load_daily で伝える
+    raise ToolFailure(f"銘柄コードの形が正しくありません: {code!r}(例: 7716、130A、U_AAPL、^GSPC)")
+
+
+def currency_of(code: str) -> str | None:
+    """価格の通貨("JPY"・"USD")。指数はポイントなので None。"""
+    return None if is_index(code) else market_of(code).currency
 
 
 @functools.lru_cache(maxsize=1)
@@ -136,10 +155,10 @@ def price(value: float) -> float:
 @server.tool()
 @tool_guard
 def get_stock_price(code: str) -> dict:
-    """銘柄の最新営業日の終値・前日比(円と%)・出来高を返す。
+    """銘柄の最新営業日の終値・前日比(値と%)・出来高を返す。価格の通貨は currency(指数は null)。
 
     Args:
-        code: 銘柄コード(例: "7716"、"130A")
+        code: 銘柄コード(例: "7716"、"130A"。米国は "U_AAPL"・"AAPL"、指数は "^GSPC")
     """
     code = normalize_code(code)
     daily = load_daily(code)
@@ -147,6 +166,7 @@ def get_stock_price(code: str) -> dict:
     result = {
         "code": code,
         "name": stock_name(code),
+        "currency": currency_of(code),
         "date": f"{daily.index[-1]:%Y-%m-%d}",
         "close": price(last["Close"]),
         "volume": int(last["Volume"]),
@@ -168,7 +188,8 @@ def get_stock_price(code: str) -> dict:
 
 @server.tool(description=(
     "直近 days 営業日の日足(日付・始値・高値・安値・終値・出来高)を、古い順(最後が最新営業日)に返す。"
-    f"code は銘柄コード(例: \"7716\")。days は営業日数(既定 {HISTORY_DEFAULT}、上限 {HISTORY_MAX})。"
+    f"code は銘柄コード(例: \"7716\"。米国は \"U_AAPL\"・\"AAPL\"、指数は \"^GSPC\")。"
+    f"days は営業日数(既定 {HISTORY_DEFAULT}、上限 {HISTORY_MAX})。価格の通貨は currency(指数は null)。"
 ))
 @tool_guard
 def get_price_history(code: str, days: int = HISTORY_DEFAULT) -> dict:
@@ -195,6 +216,7 @@ def get_price_history(code: str, days: int = HISTORY_DEFAULT) -> dict:
     return {
         "code": code,
         "name": stock_name(code),
+        "currency": currency_of(code),
         "order": "古い順(最後が最新営業日)",
         "count": len(rows),
         "from": rows[0]["date"],
@@ -204,15 +226,24 @@ def get_price_history(code: str, days: int = HISTORY_DEFAULT) -> dict:
 
 
 @functools.lru_cache(maxsize=1)
-def _index(listed_csv: Path):
-    """検索用の銘柄一覧(銘柄一覧の CSV ごとに 1 回だけ作る)。"""
-    return stock_index(load_listed())
+def _index(listed_csv: Path, us_listed_csv: Path | None):
+    """検索用の銘柄一覧(東証と米国。銘柄一覧の CSV ごとに 1 回だけ作る)。"""
+    return stock_index(load_listed(us=True))
+
+
+def _us_listed_csv() -> Path | None:
+    try:
+        return latest_listed_stocks_csv(US)
+    except FileNotFoundError:
+        return None
 
 
 @server.tool(description=(
     f"銘柄名またはコードの一部(query)で銘柄を探し、コードと銘柄名を返す(最大 {SEARCH_MAX} 件)。"
+    "東証の銘柄と、米国株(S&P 500・Nasdaq-100)・米国の主な指数を探す。米国は英語の社名かティッカーで探す。"
     "全角・半角、大文字・小文字、ひらがな・カタカナは区別しない。空白で区切ると、すべての語を含む銘柄を探す。"
-    "例: \"ナカニシ\"、\"7716\"。"
+    "返す code を他のツールにそのまま渡す(米国は U_AAPL の形)。ticker は一般的な表記(AAPL・^GSPC)。"
+    "例: \"ナカニシ\"、\"7716\"、\"apple\"、\"AAPL\"。"
 ))
 @tool_guard
 def search_stock(query: str) -> dict:
@@ -223,31 +254,47 @@ def search_stock(query: str) -> dict:
         listed_csv = latest_listed_stocks_csv()
     except FileNotFoundError as e:
         raise ToolFailure(str(e)) from None
-    found = search_stocks(_index(listed_csv), str(query), limit=SEARCH_MAX)
+    us_listed_csv = _us_listed_csv()
+    found = search_stocks(_index(listed_csv, us_listed_csv), str(query), limit=SEARCH_MAX)
     return {
         "query": query,
-        "listed": listed_csv.stem,  # 使った銘柄一覧(例 "T2612" = 2026 年 12 月版)
+        # 使った銘柄一覧(例 "T2611" = 東証の 2026 年 11 月末版、"U2612" = 米国の 2026 年 12 月に作った版)
+        "listed": [p.stem for p in (listed_csv, us_listed_csv) if p is not None],
         "count": len(found),
-        "stocks": [{"code": s.code, "name": s.name, "market": s.market} for s in found],
+        "stocks": [{"code": s.code, "ticker": display_code(s.code), "name": s.name, "market": s.market,
+                    "currency": currency_of(s.code)} for s in found],
     }
 
 
 @server.tool()
 @tool_guard
 def get_data_status() -> dict:
-    """株価データ全体の最終日と収録銘柄数を返す(数字の鮮度を判断するため)。数秒かかる。"""
-    status = data_status()
-    if status.files == 0:
+    """株価データの最終日と収録銘柄数を、市場ごと(東証と米国)に返す(数字の鮮度を判断するため)。数秒かかる。
+
+    上の段の値は東証(前からの形)。米国株・米国指数は "us" の中(米国のデータも一覧もなければ null)。
+    最終日は市場ごとに違う(米国は東部時間の日付)。
+    """
+    status = data_status(market=JP)
+    us = data_status(market=US)
+    if status.files == 0 and us.files == 0:
         raise ToolFailure(f"株価データがありません: {STOCK_DATABASE_DIR}")
+    return {
+        **_status_dict(status),
+        "us": _status_dict(us) if us.files or us.listed_name else None,
+        "server_version": __version__,
+    }
+
+
+def _status_dict(status) -> dict:
+    """1 つの市場のデータの状態。"""
     return {
         "latest_date": status.latest,           # 一番多くの銘柄がそろっている最終日
         "stocks": status.files,                 # 収録銘柄数
         "stocks_behind": status.behind,         # 最終日が latest_date より古い銘柄数(売買停止・上場廃止など)
         "expected_date": status.expected,       # 本来そろっているはずの最終日
         "up_to_date": status.up_to_date,
-        "listed": status.listed_name,           # 最新の銘柄一覧(例 "T2612")
+        "listed": status.listed_name,           # 最新の銘柄一覧(例 東証 "T2611"、米国 "U2612")
         "listed_without_data": status.listed_missing,
-        "server_version": __version__,
     }
 
 
