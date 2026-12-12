@@ -15,7 +15,10 @@
                     このホームの中で行う(進み具合を出し、100 銘柄の切れ目で中止できる)。
                     米国の銘柄一覧(U2612.csv など。core_listup_us.py)があれば、米国株・米国指数も一緒に更新し、
                     米国の最終日・銘柄数も出す(最終日は市場ごと。米国は東部時間で判定する)。
-                    日米の国債の利回り(金利。core_rates.py)も一緒に更新し、米国・日本の最終日を出す
+                    日米の国債の利回り(金利。core_rates.py)も一緒に更新し、米国・日本の最終日を出す。
+                    ウォッチリスト・保有資産の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
+                    会社指標(決算など。core_fundamentals.py)は、古い・未取得の銘柄を 1 回に上限の数まで取る。
+                    会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す
     銘柄一覧       最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
                     listed_stocks に JPX の data_j.xlsx が置かれていれば、ホームを開いたとき(株価データを
                     調べるとき)に、その「日付」の年月の CSV(T2611.csv など)を自動で作る
@@ -46,8 +49,10 @@ from datetime import date, datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import core_fundamentals
 import core_gather
 import core_listup_stocks
+import core_update
 from core_markets import COMMODITY, CRYPTO, FX, RATE_MARKETS, US, Market, display_code
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
@@ -266,6 +271,7 @@ class DataCard:
         self.queue: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
         self.gathering = False
+        self.priority_done = False  # データ更新で、ウォッチリスト・保有の銘柄が終わったか
         self.checking = False
         self.status: core_gather.DataStatus | None = None
 
@@ -306,9 +312,13 @@ class DataCard:
                 # FX・コモディティ・暗号通貨。データも一覧もなければ、その行は出さない
                 others = [(m, st) for m in (FX, COMMODITY, CRYPTO)
                           if (st := core_gather.data_status(market=m)).files or st.listed_name]
+                try:  # 会社指標(東証の株式)の保存の状態。各ファイルの先頭だけを読む
+                    funds = core_fundamentals.store_status()
+                except (OSError, KeyError, ValueError):
+                    funds = None
                 # 米国の株価も銘柄一覧もなければ、米国の行は出さない
                 self.queue.put(("status", core_gather.data_status(), us if us.files or us.listed_name else None,
-                                rates, others))
+                                rates, others, funds))
             except Exception as e:  # noqa: BLE001  調べられなくても、画面は動かし続ける
                 self.queue.put(("status_error", f"{type(e).__name__}: {e}"))
 
@@ -316,7 +326,8 @@ class DataCard:
 
     def _show_status(self, status: core_gather.DataStatus, us: core_gather.DataStatus | None = None,
                      rates: list[core_gather.DataStatus] | None = None,
-                     others: list[tuple[Market, core_gather.DataStatus]] | None = None) -> None:
+                     others: list[tuple[Market, core_gather.DataStatus]] | None = None,
+                     funds: core_fundamentals.StoreStatus | None = None) -> None:
         self.status = status
         if status.files == 0:
             self.latest_var.set("株価データがありません")
@@ -352,6 +363,13 @@ class DataCard:
                              + (f"(データのない{unit} {other.listed_missing:,})" if other.listed_missing else ""))
                 if not other.up_to_date:
                     self.latest_label.configure(foreground=WARNING)
+            if funds is not None:  # 会社指標(決算など)。足りない分は、データ更新のたびに少しずつ取る
+                text = f"会社指標  {funds.listed:,} 銘柄中 {funds.saved:,} 銘柄保存済み"
+                if funds.oldest:
+                    text += f"、最古の取得 {funds.oldest[:10]}"
+                if funds.failed:
+                    text += f"、失敗 {funds.failed:,} 銘柄"
+                notes.append(text)
             self.count_var.set("\n".join(notes))
         self.home.listed_card.show(status.listed_name)
 
@@ -398,9 +416,13 @@ class DataCard:
             crypto_codes = core_gather.listed_codes(crypto_csv)
             codes += crypto_codes
             target += f"、暗号通貨 {crypto_csv.name} の {len(crypto_codes):,} 銘柄"
+        limit = load_settings().fundamentals_update_limit
         if not messagebox.askyesno(
             APP_NAME, f"{target}の株価を取得・更新します。\n"
-                      "数分かかります(初回は数十分)。始めますか?", parent=self.card,
+                      f"会社指標(決算など)も、古い・未取得の銘柄を取ります(ウォッチリスト・保有の銘柄と、"
+                      f"ほかに最大 {limit:,} 銘柄)。\n"
+                      "ウォッチリスト・保有の銘柄を先に更新します。数分〜十数分かかります(初回の株価は数十分)。"
+                      "始めますか?", parent=self.card,
         ):
             return
         self.gathering = True
@@ -408,17 +430,18 @@ class DataCard:
         self.update_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.progress.configure(maximum=len(codes), value=0)
-        self.result_var.set(f"取得中… 0 / {len(codes):,} 銘柄")
-        started = time.time()
+        self.result_var.set("準備中…(ウォッチリスト・保有の銘柄を調べています)")
+        self.priority_done = False
 
-        def progress(done: int, total: int) -> None:
-            self.queue.put(("progress", done, total))
+        def progress(stage: str, done: int, total: int) -> None:
+            self.queue.put(("progress", stage, done, total))
 
         def work():
             try:
                 core_gather.STOCK_DATABASE_DIR.mkdir(parents=True, exist_ok=True)
-                gatherer = core_gather.gather(codes, on_progress=progress, cancel=self.cancel)
-                self.queue.put(("done", gatherer, time.time() - started))
+                result = core_update.run_update(codes, on_progress=progress, cancel=self.cancel,
+                                                on_priority_done=lambda: self.queue.put(("priority_done",)))
+                self.queue.put(("done", result))
             except core_gather.GatherCancelled:
                 self.queue.put(("cancelled",))
             except core_gather.GatherBusy as e:
@@ -433,7 +456,8 @@ class DataCard:
         if self.gathering:
             self.cancel.set()
             self.cancel_button.configure(state="disabled")
-            self.result_var.set(self.result_var.get() + "  中止しています(今の 100 銘柄が終わったら止まります)…")
+            self.result_var.set(self.result_var.get() + "  中止しています(株価は今の 100 銘柄、会社指標は今の銘柄が"
+                                "終わったら止まります)…")
 
     def poll(self) -> None:
         """別のスレッドから届いた結果を反映する。"""
@@ -452,10 +476,15 @@ class DataCard:
                 self.checking = False
                 self.latest_var.set(f"株価データを調べられません: {message[1]}")
             elif kind == "progress":
-                _, done, total = message
+                _, stage, done, total = message
                 self.progress.configure(maximum=max(total, 1), value=done)
                 if not self.cancel.is_set():
-                    self.result_var.set(f"取得中… {done:,} / {total:,} 銘柄")
+                    head = "✓ ウォッチリスト・保有の更新完了\n" if self.priority_done else ""
+                    self.result_var.set(f"{head}{stage} 取得中… {done:,} / {total:,} 銘柄")
+            elif kind == "priority_done":
+                self.priority_done = True
+                if not self.cancel.is_set():
+                    self.result_var.set("✓ ウォッチリスト・保有の更新完了(残りの銘柄を更新しています)")
             else:
                 self._finish(kind, message)
 
@@ -464,7 +493,8 @@ class DataCard:
         self.update_button.configure(state="normal")
         self.cancel_button.configure(state="disabled")
         if kind == "done":
-            gatherer, elapsed = message[1], message[2]
+            result = message[1]
+            gatherer, elapsed = result.prices, result.elapsed
             counts = defaultdict(int)
             for text in gatherer.results.values():
                 counts[text.split("]")[0].lstrip("[")] += 1
@@ -480,6 +510,7 @@ class DataCard:
                 if len(failed) == len(gatherer.results):
                     text += ("\nすべての銘柄が取得できませんでした。通信(SSL・プロキシ・アクセス制限)か、"
                              "yfinance が古い可能性があります(pip install -U yfinance curl_cffi)。")
+            text += "\n" + fund_summary(result)
             self.result_var.set("完了: " + text)
         elif kind == "cancelled":
             self.result_var.set("中止しました(取得済みの銘柄は保存されています)。")
@@ -489,6 +520,24 @@ class DataCard:
             self.result_var.set(f"データ更新でエラーが起きました: {message[1]}")
         self.check_status()
         self.home.asset_card.refresh()
+
+
+def fund_summary(result: core_update.UpdateResult) -> str:
+    """データ更新の結果の、会社指標の行。"""
+    fetched = [result.fund_priority, result.fund_rest]
+    saved = sum(f.saved for f in fetched)
+    failed = [f.code for r in fetched for f in r.failures]
+    text = f"会社指標: {saved:,} 銘柄を保存"
+    if result.priority:
+        text += f"(うちウォッチリスト・保有 {result.fund_priority.saved:,})"
+    if failed:
+        text += f"、失敗 {len(failed):,}({' '.join(failed[:5])}{' ほか' if len(failed) > 5 else ''})"
+    stopped = result.fund_rest.stopped or result.fund_priority.stopped
+    if stopped:
+        text += f"\n{stopped}"
+    elif result.fund_remaining:
+        text += f"。残り {result.fund_remaining:,} 銘柄は次の更新から(古い順)"
+    return text
 
 
 # ---- 銘柄一覧 ----

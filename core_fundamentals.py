@@ -65,7 +65,9 @@ import logging
 import math
 import os
 import sys
+import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -76,7 +78,7 @@ import yaml
 import yfinance as yf
 
 from core_markets import JP, market_of
-from core_settings import current_settings, data_root
+from core_settings import APP_DIR, acquire_lock, current_settings, data_root, release_lock
 
 FUNDAMENTALS_DIR = data_root() / "fundamentals_database"
 SOURCE = "yfinance"
@@ -84,6 +86,8 @@ REFRESH_DAYS = 7     # --all で、この日数以内に取得した銘柄は飛
 WORKERS = 2          # 同時に取得する銘柄数(Yahoo への負荷を考えて控えめにする)
 RETRY_WAIT = 60      # Yahoo のアクセス制限に当たったとき、取り直すまで待つ秒数
 FETCH_INTERVAL = 1.0  # まとめて取るとき、1 銘柄ごとにあける秒数(同時に取る銘柄ごと。アクセス制限を避けるため)
+# まとめて取るときのロック(コマンドラインの --all とホームのデータ更新が、同時に Yahoo に問い合わせないため)
+FUNDAMENTALS_LOCK = APP_DIR / "fundamentals.lock"
 AVERAGE_EPS_YEARS = 3
 
 NOT_SUPPORTED = "東証以外(米国株・金利・FX・コモディティ・暗号通貨)の会社指標は未対応です"
@@ -410,6 +414,33 @@ def load_fundamentals(code: str, directory: Path | None = None) -> Fundamentals 
         return None
 
 
+@dataclass(frozen=True)
+class Header:
+    """保存ファイルの先頭の項目(取得日時と失敗の有無)。一覧の集計用に、ファイルの先頭の数行だけを読む。"""
+    fetched_at: str
+    failed: bool
+
+
+def read_header(code: str, directory: Path | None = None) -> Header | None:
+    """保存ファイルの fetched_at と error を、先頭の行だけから読む(annual より前。to_dict の並び)。なければ None。"""
+    path = (directory or FUNDAMENTALS_DIR) / f"{code}.yaml"
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as file:
+            for line in file:
+                if line.startswith(("annual:", "quarterly:", "snapshot:")):
+                    break
+                key, _, value = line.partition(":")
+                if key in ("fetched_at", "error"):
+                    values[key] = value.strip().strip("'\"")
+    except OSError:
+        return None
+    if "fetched_at" not in values:  # 形の違うファイルは、全体を読んで確かめる
+        loaded = load_fundamentals(code, directory)
+        return Header(loaded.fetched_at, bool(loaded.error)) if loaded else None
+    return Header(values["fetched_at"], bool(values.get("error")))
+
+
 def saved_codes(directory: Path | None = None) -> list[str]:
     """保存してある銘柄のキー。"""
     directory = directory or FUNDAMENTALS_DIR
@@ -547,9 +578,9 @@ def refresh_order(codes: list[str], directory: Path | None = None, refresh_days:
     limit = ((now or datetime.now()) - timedelta(days=refresh_days)).isoformat(timespec="seconds")
     fetched, failed = {}, set()
     for code in dict.fromkeys(codes):
-        saved = load_fundamentals(code, directory)
-        fetched[code] = saved.fetched_at if saved else ""
-        if saved is not None and saved.error:
+        header = read_header(code, directory)
+        fetched[code] = header.fetched_at if header else ""
+        if header is not None and header.failed:
             failed.add(code)
     targets = [c for c, at in fetched.items() if at < limit or c in failed]
     return sorted(targets, key=lambda c: fetched[c])  # sorted は安定なので、同じ日時(未取得)は一覧の順
@@ -566,47 +597,97 @@ def fetch_with_retry(code: str, directory: Path | None = None, wait: float = RET
     return fetch_fundamentals(code, previous)
 
 
-def fetch_and_save(codes: list[str], workers: int = WORKERS,
-                   directory: Path | None = None) -> tuple[list[Fundamentals], str]:
+@dataclass(frozen=True)
+class FetchResult:
+    """まとめて取得した結果。"""
+    saved: int = 0                                     # 保存した銘柄数(失敗して error を入れて保存したものも含む)
+    failures: list = field(default_factory=list)       # 失敗した銘柄(Fundamentals)
+    stopped: str = ""                                  # 途中で止めた・取らなかった理由(アクセス制限・別の画面で実行中)
+    cancelled: bool = False                            # 中止された
+
+
+def fetch_and_save(codes: list[str], workers: int = WORKERS, directory: Path | None = None,
+                   on_progress: Callable[[int, int], None] | None = None,
+                   cancel: threading.Event | None = None) -> FetchResult:
     """銘柄をまとめて取得し、1 銘柄ずつすぐ保存する(中断しても、それまでの分は残る)。
 
-    (失敗した銘柄, 中断の理由)を返す。アクセス制限が続いたら、残りは取らずに止める(理由に入れる)。
-    制限で取れなかった銘柄は保存しないので、もう一度実行すると続きから取る。
+    アクセス制限が続いたら、残りは取らずに止める(stopped に理由)。制限で取れなかった銘柄は保存しないので、
+    もう一度実行すると続きから取る。cancel が立ったら、取得中の銘柄が終わったところで止める(cancelled)。
+    on_progress を渡すと、1 銘柄ごとに (処理済みの銘柄数, 全体の銘柄数) を渡して呼ぶ(渡さなければ 1 行ずつ表示する)。
+    別の画面(--all など)が取得中なら、何も取らずに stopped に理由を入れて返す(FUNDAMENTALS_LOCK)。
     """
-    failures = []
-    total = len(codes)
+    if not codes:
+        return FetchResult()
+    if not acquire_lock(FUNDAMENTALS_LOCK):
+        return FetchResult(stopped="別の画面(コマンドラインの --all など)で会社指標を取得中のため、今回は取りませんでした")
+    saved, failures, total = 0, [], len(codes)
     pool = ThreadPoolExecutor(max_workers=max(1, workers))
-    try:
-        def paced(code: str) -> Fundamentals:
-            try:
-                return fetch_with_retry(code, directory)
-            finally:
-                time.sleep(FETCH_INTERVAL)
 
+    def cancelled() -> bool:
+        return cancel is not None and cancel.is_set()
+
+    def paced(code: str) -> Fundamentals | None:
+        if cancelled():
+            return None
+        try:
+            return fetch_with_retry(code, directory)
+        finally:
+            time.sleep(FETCH_INTERVAL)
+
+    try:
         futures = {pool.submit(paced, code): code for code in codes}
         for done, future in enumerate(as_completed(futures), 1):
             try:
                 f = future.result()
             except RateLimited as e:
                 pool.shutdown(wait=True, cancel_futures=True)  # 取得中の銘柄は終わるのを待つ(保存はしない)
-                return failures, (f"Yahoo のアクセス制限が続くため、{done - 1} / {total} 銘柄で止めました({e})。"
-                                  "時間をおいて(30 分〜数時間)もう一度実行すると、続きから取得します。")
+                return FetchResult(saved, failures, (
+                    f"Yahoo のアクセス制限が続くため、{done - 1} / {total} 銘柄で止めました({e})。"
+                    "時間をおいて(30 分〜数時間)もう一度実行すると、続きから取得します。"))
+            if f is None or cancelled():
+                if f is not None:  # 中止の前に取り終えていた分は保存する
+                    save_fundamentals(f, directory)
+                    saved += 1
+                pool.shutdown(wait=True, cancel_futures=True)
+                return FetchResult(saved, failures, "中止しました", cancelled=True)
             if f.error and market_of(f.code) is not JP:
                 failures.append(f)  # 未対応の市場は保存しない
-                print(f"[{done}/{total}] {f.code}: {f.error}", flush=True)
-                continue
-            save_fundamentals(f, directory)
-            if f.error:
-                failures.append(f)
-            latest = f.latest.end if f.latest else "—"
-            print(f"[{done}/{total}] {f.code}: {'失敗 ' + f.error if f.error else '保存'}"
-                  f"(年次 {len(f.annual)} 期、直近 {latest})", flush=True)
+            else:
+                save_fundamentals(f, directory)
+                saved += 1
+                if f.error:
+                    failures.append(f)
+            if on_progress is not None:
+                on_progress(done, total)
+            else:
+                latest = f.latest.end if f.latest else "—"
+                print(f"[{done}/{total}] {f.code}: {'失敗 ' + f.error if f.error else '保存'}"
+                      f"(年次 {len(f.annual)} 期、直近 {latest})", flush=True)
     except KeyboardInterrupt:
         print("中断しました。もう一度実行すると、続きから取得します。", flush=True)
         pool.shutdown(wait=False, cancel_futures=True)
         raise
+    finally:
+        release_lock(FUNDAMENTALS_LOCK)
     pool.shutdown()
-    return failures, ""
+    return FetchResult(saved, failures)
+
+
+@dataclass(frozen=True)
+class StoreStatus:
+    """東証の株式のうち、会社指標を保存している銘柄の状態(ホームのデータの状態に出す)。"""
+    listed: int          # 東証の銘柄一覧の株式の数
+    saved: int           # そのうち保存してある銘柄数
+    oldest: str          # 一番古い取得日時(保存がなければ "")
+    failed: int          # 失敗(error あり)の銘柄数
+
+
+def store_status(directory: Path | None = None) -> StoreStatus:
+    """会社指標のストアの状態を、各ファイルの先頭だけを読んで集計する。"""
+    listed = jp_listed_codes()
+    headers = [h for code in listed if (h := read_header(code, directory))]
+    return StoreStatus(len(listed), len(headers), min((h.fetched_at for h in headers), default=""),
+                       sum(h.failed for h in headers))
 
 
 def print_failures(failures: list[Fundamentals]) -> None:
@@ -717,6 +798,9 @@ def _self_test() -> None:
         save_fundamentals(Fundamentals("1111", fetched_at="2026-12-12T11:00:00", error="取れません"), directory)
         order = refresh_order(["1111", "7203"], directory, now=datetime(2026, 12, 12, 12))
         assert order == ["1111"], order  # 失敗した銘柄は、最近でも取り直す
+        assert read_header("1111", directory) == Header("2026-12-12T11:00:00", True)
+        assert read_header("7203", directory) == Header("2026-12-12T11:30:00", False)
+        assert read_header("0001", directory).fetched_at == "2026-12-01" and read_header("9999", directory) is None
         assert _info_blocked({"trailingPegRatio": None}) and not _info_blocked({"symbol": "7203.T"})
     print("core_fundamentals: すべての確認に通りました。")
 
@@ -746,14 +830,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 1
     try:
-        failures, stopped = fetch_and_save(codes)
+        result = fetch_and_save(codes)
     except KeyboardInterrupt:
         return 130
-    print_failures(failures)
-    if stopped:
-        print(stopped)
+    print_failures(result.failures)
+    if result.stopped:
+        print(result.stopped)
         return 2
-    return 1 if failures else 0
+    return 1 if result.failures else 0
 
 
 if __name__ == "__main__":

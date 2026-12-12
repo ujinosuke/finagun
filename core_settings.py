@@ -48,6 +48,11 @@ CORRELATION_PERIOD_NAMES = ("3か月", "6か月", "1年", "全期間")
 THUMBNAIL_COLUMN_CHOICES = (1, 2, 3)  # スクリーニングのサムネイル一覧の列数
 # 会社指標(PER・PBR など)の計算方法 -> 表示名(core_fundamentals.metrics)
 FUNDAMENTALS_SOURCES = {"local": "その場計算(保存した決算と株価)", "yahoo": "ネットの値(Yahoo)"}
+# 数の設定の、受け付ける範囲(項目 -> (最小, 最大))。範囲の外・数でない値は既定値にする
+NUMBER_RANGES = {
+    "fundamentals_refresh_days": (1, 365),
+    "fundamentals_update_limit": (0, 10000),
+}
 
 
 def app_title(name: str) -> str:
@@ -69,6 +74,8 @@ class Settings:
     help_tooltips: bool = True      # 投資用語にマウスを乗せたとき、説明の吹き出しを出すか(gui_help.py)
     thumbnail_columns: int = 2      # スクリーニングのサムネイル一覧の列数(1 - 3。fina_screening.py)
     fundamentals_source: str = "local"  # 会社指標の計算方法("local" その場計算 / "yahoo" ネットの値。core_fundamentals.py)
+    fundamentals_refresh_days: int = 30  # 会社指標を取り直す、取得からの日数(データ更新・銘柄比較。core_update.py)
+    fundamentals_update_limit: int = 200  # データ更新 1 回で、ウォッチリスト・保有以外に取る会社指標の銘柄数の上限
 
 
 CHART_DEFAULT_KEYS = {  # chart_defaults の項目 -> 値の型
@@ -99,6 +106,10 @@ def parse_settings(data) -> Settings:
                 if isinstance(value, dict):
                     values[f.name] = {k: v for k, v in value.items()
                                       if k in CHART_DEFAULT_KEYS and type(v) is CHART_DEFAULT_KEYS[k]}
+            elif f.name in NUMBER_RANGES:
+                low, high = NUMBER_RANGES[f.name]
+                if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+                    values[f.name] = value
             elif isinstance(f.default, bool):
                 if isinstance(value, bool):
                     values[f.name] = value
@@ -266,6 +277,12 @@ def _self_test() -> None:
         assert load_settings(path).thumbnail_columns == 2
         path.write_text('{"benchmark": "U_IXIC"}', encoding="utf-8")  # 米国の指数も読み込める
         assert load_settings(path).benchmark == "U_IXIC"
+        path.write_text('{"fundamentals_refresh_days": 14, "fundamentals_update_limit": 0}', encoding="utf-8")
+        assert (load_settings(path).fundamentals_refresh_days, load_settings(path).fundamentals_update_limit) == (14, 0)
+        path.write_text('{"fundamentals_refresh_days": 0, "fundamentals_update_limit": "300"}', encoding="utf-8")
+        assert (load_settings(path).fundamentals_refresh_days, load_settings(path).fundamentals_update_limit) == (30, 200)
+        path.write_text('{"fundamentals_refresh_days": true}', encoding="utf-8")
+        assert load_settings(path).fundamentals_refresh_days == 30
         path.write_text('{"fundamentals_source": "yahoo"}', encoding="utf-8")
         assert load_settings(path).fundamentals_source == "yahoo"
         path.write_text('{"fundamentals_source": "web"}', encoding="utf-8")

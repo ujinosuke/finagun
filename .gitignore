@@ -48,6 +48,7 @@ settings.json.bak
 logs/
 torecan.lock
 gather.lock
+fundamentals.lock
 
 # 初期化したときに移した保存ファイル(git 管理外)
 backup/

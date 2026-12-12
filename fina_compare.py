@@ -17,7 +17,8 @@
     (settings.json の fundamentals_source)。平均EPS PER・自己資本比率は Yahoo にないので、どちらでもその場計算。
     予想 PER は材料を持てないので、どちらでも Yahoo の値。
     銀行・保険・証券・REIT は EV/Rev・EV/EBITDA を「—」にする(core_fundamentals.ev_applicable)。
-    ストアにない銘柄・取得から 30 日より古い銘柄は、裏で yfinance から取得して保存し、取れたら表示を直す。
+    ストアにない銘柄・取得から 30 日(全体設定の fundamentals_refresh_days)より古い銘柄は、裏で yfinance から
+    取得して保存し、取れたら表示を直す。
     騰落率から右の列(テクニカル)は、stock_database フォルダの保存済み日足から計算する(外部からは取得しない)。
     価格は終値だけを使う。例外は 52 週高値・安値(日中の高値・安値)と ATR(高値・安値・終値)。
     表の最後の 4 行は、指標の列ごとの High(最大)・Average(平均)・Median(中央値)・Low(最小)。
@@ -133,7 +134,6 @@ COMPARE_PATH = BASE_DIR / "compare.json"
 # 3: グループは watchlist.json に持つ(2 は groups、1 は codes だけを compare.json に持っていた)
 FORMAT_VERSION = 4
 WORKERS = 2          # ストアにない銘柄の会社指標を、同時に取得する銘柄数(Yahoo への負荷を考えて控えめに)
-FUND_REFRESH_DAYS = 30  # 会社指標のストアが、取得からこの日数より古い銘柄は、開いたときに裏で取り直す
 POLL_INTERVAL = 100  # 取得結果を画面に反映する間隔(ミリ秒)
 MISSING = "—"        # 値がないときの表示
 MAX_YEARS = 5        # 業績で並べる期の数の上限
@@ -933,11 +933,13 @@ class CompareApp(ttk.Frame):
     # ---- 取得(指標・業績) ----
 
     def load_funds(self, codes: list[str], retry_failed: bool = False) -> None:
-        """会社指標のストアから読む。ストアにない・FUND_REFRESH_DAYS 日より古い銘柄は、裏で取得する。
+        """会社指標のストアから読む。ストアにない・取得から fundamentals_refresh_days 日より古い銘柄は、裏で取得する。
 
         retry_failed なら、取得に失敗した銘柄も取り直す(「更新」のとき)。
         """
-        limit = (datetime.now() - timedelta(days=FUND_REFRESH_DAYS)).isoformat(timespec="seconds")
+        # 取得から fundamentals_refresh_days 日(全体設定。既定 30 日)より古い銘柄は、裏で取り直す
+        refresh_days = load_settings().fundamentals_refresh_days
+        limit = (datetime.now() - timedelta(days=refresh_days)).isoformat(timespec="seconds")
         stale = []
         for code in codes:
             self.metric_cache.pop(code, None)

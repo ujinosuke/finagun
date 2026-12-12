@@ -388,11 +388,14 @@ class Gatherer:
 
 
 def gather(codes: list[str], on_progress: Callable[[int, int], None] | None = None,
-           cancel: threading.Event | None = None) -> Gatherer:
+           cancel: threading.Event | None = None, lock: bool = True) -> Gatherer:
     """銘柄を取得・更新する。失敗した銘柄は、少し待ってからもう一度だけ試す。
 
     別の画面で実行中なら GatherBusy、中止されたら GatherCancelled を投げる。
+    lock=False は、呼び出し側が GATHER_LOCK を持っているとき(core_update.py が何回かに分けて呼ぶ)。
     """
+    if not lock:
+        return _gather(codes, Gatherer(on_progress, cancel, len(codes)))
     if not acquire_lock(GATHER_LOCK):
         raise GatherBusy("別の画面(ホームやコマンドライン)でデータ更新を実行中です")
     try:
