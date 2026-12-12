@@ -66,3 +66,6 @@ pico_doc/
 
 # VS Code のワークスペース(個人用)
 *.code-workspace
+
+# 個人用のウォッチリスト CSV ファイル(個人ごとの登録内容。git 管理外)
+user-watchlist.csv
