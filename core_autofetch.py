@@ -5,8 +5,9 @@
 タスクスケジューラの中身を設定に合わせる(設定と登録を二重に管理しない。時刻を変えたら登録し直す)。
 
 登録するタスク(タスクスケジューラの「ToreCan」フォルダ。ほかのタスクは触らない):
-    \\ToreCan\\AutoFetchJP   毎日 auto_fetch_jp_time に  pythonw core_update.py --stage jp
-    \\ToreCan\\AutoFetchUS   毎日 auto_fetch_us_time に  pythonw core_update.py --stage us
+    \\ToreCan\\AutoFetchJP   毎日 auto_fetch_jp_time に  pythonw core_update.py --stage jp --auto
+    \\ToreCan\\AutoFetchUS   毎日 auto_fetch_us_time に  pythonw core_update.py --stage us --auto
+(--auto はログに「自動」と書くための印)。登録・削除の結果はログ(core_log)にも残す。
 条件: スリープを解除して実行する。AC 電源につながっているときだけ始める(途中で外れても続ける)。
 ネットにつながっているときだけ。時刻に動けなかったら(電源が切れていたなど)、動けるようになったらすぐ動く。
 同じタスクが動いていれば新しく始めない。2 時間で打ち切る。pythonw で動かすので画面(コンソール)は出ない。
@@ -18,6 +19,7 @@
     python core_autofetch.py --run jp  # 登録したタスクを今すぐ動かす(確認用)
 """
 
+import logging
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,7 @@ STAGE_NAMES = {"jp": "日本分(東証の株価と会社指標)", "us": "米国�
 SCRIPT = APP_DIR / "core_update.py"
 TIME_LIMIT = "PT2H"  # 打ち切るまでの時間(ISO 8601)
 NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+log = logging.getLogger("core_autofetch")
 NOT_AVAILABLE = "この環境ではタスクスケジューラが使えないため、自動取得は登録できません(Windows だけ)。設定は保存しました。"
 
 
@@ -66,7 +69,7 @@ def pythonw() -> str:
 def task_xml(stage: str, time: str, python: str | None = None) -> str:
     """タスクの定義(タスクスケジューラの XML)。time は "HH:MM"。"""
     python = python or pythonw()
-    arguments = f'"{SCRIPT}" --stage {stage}'
+    arguments = f'"{SCRIPT}" --stage {stage} --auto'
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="{NAMESPACE}">
   <RegistrationInfo>
@@ -176,13 +179,22 @@ def apply(settings: Settings | None = None) -> str:
     """
     settings = settings or load_settings()
     if not available():
+        if settings.auto_fetch:
+            log.warning("自動取得: タスクスケジューラが使えない環境のため、登録しませんでした")
         return NOT_AVAILABLE if settings.auto_fetch else ""
     times = {"jp": settings.auto_fetch_jp_time, "us": settings.auto_fetch_us_time}
-    if settings.auto_fetch:
-        for stage, time in times.items():
-            register(stage, time)
-        return f"自動取得を登録しました(毎日 日本分 {times['jp']}、米国分 {times['us']})。"
-    removed = [stage for stage in TASKS if unregister(stage)]
+    try:
+        if settings.auto_fetch:
+            for stage, time in times.items():
+                register(stage, time)
+            log.info("タスクスケジューラに登録: %s 毎日 %s、%s 毎日 %s", TASKS["jp"], times["jp"], TASKS["us"], times["us"])
+            return f"自動取得を登録しました(毎日 日本分 {times['jp']}、米国分 {times['us']})。"
+        removed = [stage for stage in TASKS if unregister(stage)]
+    except (AutoFetchError, OSError, subprocess.SubprocessError) as e:
+        log.error("タスクスケジューラへの反映に失敗: %s", e)
+        raise
+    if removed:
+        log.info("タスクスケジューラから削除: %s", "、".join(TASKS[stage] for stage in removed))
     return "自動取得の登録を削除しました。" if removed else ""
 
 
@@ -204,11 +216,14 @@ def status_text() -> str:
 def run_now(stage: str) -> None:
     """登録したタスクを今すぐ動かす(確認用)。失敗したら AutoFetchError。"""
     done = _schtasks("/Run", "/TN", TASKS[stage])
+    log.info("タスク %s を手動で起動%s", TASKS[stage], "" if done.returncode == 0 else f"できず: {_message(done)}")
     if done.returncode != 0:
         raise AutoFetchError(f"{STAGE_NAMES[stage]}のタスクを動かせません: {_message(done)}")
 
 
 def main() -> int:
+    import core_log
+    core_log.setup("core_autofetch")
     args = sys.argv[1:]
     try:
         if args[:1] == ["--apply"]:

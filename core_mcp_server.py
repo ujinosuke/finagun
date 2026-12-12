@@ -495,6 +495,8 @@ def _status_dict(status) -> dict:
 
 
 def main() -> None:
+    import core_log
+    core_log.setup("torecan.mcp")  # 標準エラーに加えて、ToreCan のログファイルにも残す(標準出力は使わない)
     log.info("ToreCan MCP サーバー v%s を起動します(データ: %s)", __version__, STOCK_DATABASE_DIR)
     server.run("stdio")
 

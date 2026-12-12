@@ -22,6 +22,7 @@
 """
 
 import json
+import logging
 import os
 import sys
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -52,6 +53,7 @@ FUNDAMENTALS_SOURCES = {"local": "その場計算(保存した決算と株価)",
 NUMBER_RANGES = {
     "fundamentals_refresh_days": (1, 365),
     "fundamentals_update_limit": (0, 10000),
+    "log_retention_days": (1, 3650),
 }
 # 時刻の設定("HH:MM")。形の違う値は既定値にする("7:00" は "07:00" にそろえる)
 TIME_SETTINGS = ("auto_fetch_jp_time", "auto_fetch_us_time")
@@ -94,6 +96,7 @@ class Settings:
     auto_fetch: bool = False             # 自動取得をするか
     auto_fetch_jp_time: str = "17:00"    # 日本の分(東証の株価 + 会社指標)を取る時刻
     auto_fetch_us_time: str = "07:00"    # 米国の分(米国株・金利・FX・コモディティ・暗号通貨 + 米国の会社指標)を取る時刻
+    log_retention_days: int = 30         # ログ(logs/torecan_YYYYMMDD.log)を残す日数。古いものは起動時に消す(core_log.py)
 
 
 CHART_DEFAULT_KEYS = {  # chart_defaults の項目 -> 値の型
@@ -169,8 +172,13 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
 
 def update_settings(path: Path | None = None, **changes) -> Settings:
     """ファイルを読み直してから一部だけ変えて保存する(他のプログラムが変えた項目を消さないため)。"""
-    settings = replace(load_settings(path), **changes)
+    before = load_settings(path)
+    settings = replace(before, **changes)
     save_settings(settings, path)
+    changed = [f"{key}: {getattr(before, key)!r} → {value!r}" for key, value in changes.items()
+               if getattr(before, key) != value]
+    if changed:  # ログ(core_log が用意したファイル)に、変わった項目だけを残す
+        logging.getLogger("core_settings").info("設定を変更: %s", "、".join(changed))
     return settings
 
 

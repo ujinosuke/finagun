@@ -2164,6 +2164,8 @@ class ExcelWriter:
 
 
 def main() -> int:
+    import core_log
+    core_log.setup("fina_compare")  # 裏で取る会社指標の結果(アクセス制限・失敗)を、ToreCan のログに残す
     root = tk.Tk()
     apply_theme(root)  # ToreCan の色・フォント(gui_theme.py)
     root.title(app_title("compare"))

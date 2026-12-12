@@ -41,6 +41,7 @@
 import argparse
 import contextlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -73,6 +74,7 @@ PRIME_PREFIX = "プライム"  # 銘柄一覧の「市場・商品区分」(プ�
 STAGES = {"jp": "日本分", "us": "米国分", "all": "全部"}  # 段階 -> 画面に出す名前
 RESULT_PATH = APP_DIR / "logs" / "last_auto_fetch.json"  # コマンドラインで動かした結果(段階ごとに直近 1 回)
 # 終了コード
+log = logging.getLogger("core_update")
 EXIT_OK, EXIT_ERROR, EXIT_FAILED, EXIT_STOPPED, EXIT_BUSY, EXIT_CANCELLED = 0, 1, 2, 3, 4, 130
 # 保存済みの最終日がこの日数より前の銘柄は、株価の取得に失敗しても失敗に数えない(上場廃止・売買停止で、
 # 銘柄一覧に残っているだけのものが毎回失敗するため。結果には「古い銘柄」として別に残す)
@@ -176,7 +178,46 @@ def fund_stocks(stage: str) -> list[str]:
 def run_update(codes: list[str], on_progress: Callable[[str, int, int], None] | None = None,
                cancel: threading.Event | None = None,
                on_priority_done: Callable[[], None] | None = None,
-               fund_stocks: list[str] | None = None) -> UpdateResult:
+               fund_stocks: list[str] | None = None, trigger: str = "手動", stage: str = "all") -> UpdateResult:
+    """株価と会社指標を、優先の銘柄から順に更新する(_run_update)。始まり・終わり・失敗をログに残す。
+
+    trigger(手動・自動・コマンド)と stage は、ログに書くためだけに使う。
+    """
+    name = f"データ更新({trigger}・{STAGES.get(stage, stage)})"
+    log.info("%sを開始: 株価 %s 銘柄", name, f"{len(codes):,}")
+    try:
+        result = _run_update(codes, on_progress, cancel, on_priority_done, fund_stocks)
+    except GatherBusy as e:
+        log.warning("%sは取得せず: %s", name, e)
+        raise
+    except (GatherCancelled, KeyboardInterrupt):
+        log.info("%sを中止しました(取得済みの分は保存済み)", name)
+        raise
+    except Exception as e:
+        log.exception("%sでエラー: %s: %s", name, type(e).__name__, e)
+        raise
+    log_result(name, summarize(stage, result), result)
+    return result
+
+
+def log_result(name: str, record: dict, result: UpdateResult) -> None:
+    """データ更新の結果をログに残す。失敗・停止があれば WARNING。"""
+    problem = record["prices_failed"] or record["fund_failed"] or record["stopped"]
+    text = (f"{name}完了: 株価 {record['prices_total']:,} 銘柄(更新 {record['prices_updated']:,}、"
+            f"失敗 {record['prices_failed']:,}、古い銘柄 {record['prices_stale']:,})、"
+            f"会社指標 保存 {record['fund_saved']:,}・失敗 {record['fund_failed']:,}・次回に回す {record['fund_remaining']:,}、"
+            f"所要 {record['elapsed'] / 60:.1f} 分")
+    (log.warning if problem else log.info)(text)
+    if record["prices_failed"]:
+        reasons = "、".join(f"{reason}({n:,})" for reason, n in result.prices.failure_reasons()[:3])
+        log.warning("株価の取得に失敗 %s 銘柄: %s%s", f"{record['prices_failed']:,}",
+                    " ".join(record["prices_failed_codes"]), f" — 理由: {reasons}" if reasons else "")
+
+
+def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] | None = None,
+                cancel: threading.Event | None = None,
+                on_priority_done: Callable[[], None] | None = None,
+                fund_stocks: list[str] | None = None) -> UpdateResult:
     """株価と会社指標を、優先の銘柄から順に更新する(モジュールの説明の順番)。
 
     on_progress には (段階の名前, 処理済みの数, その段階の数) を渡す。優先の銘柄の株価と会社指標が終わったら
@@ -331,7 +372,7 @@ def save_record(stage: str, record: dict, path: Path | None = None) -> None:
     os.replace(temporary, path)
 
 
-def run_stage(stage: str, path: Path | None = None) -> int:
+def run_stage(stage: str, path: Path | None = None, trigger: str = "コマンド") -> int:
     """段階を 1 回動かし、結果をファイルに残して終了コードを返す(コマンドラインの入口)。"""
     started = time.time()
     record = {"stage": stage, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
@@ -346,7 +387,8 @@ def run_stage(stage: str, path: Path | None = None) -> int:
         try:
             codes, target = stage_codes(stage)
             print(f"{STAGES[stage]}: {target}を更新します。", flush=True)
-            result = run_update(codes, on_progress=progress, fund_stocks=fund_stocks(stage))
+            result = run_update(codes, on_progress=progress, fund_stocks=fund_stocks(stage), trigger=trigger,
+                                stage=stage)
             record.update(summarize(stage, result))
             code = exit_code_of(record)
             record["status"] = {EXIT_OK: "ok", EXIT_FAILED: "failed", EXIT_STOPPED: "stopped"}[code]
@@ -357,6 +399,8 @@ def run_stage(stage: str, path: Path | None = None) -> int:
         except Exception as e:  # noqa: BLE001  銘柄一覧がない・通信の失敗など。結果に残して終える
             code, record["status"], record["error"] = EXIT_ERROR, "error", f"{type(e).__name__}: {e}"
     record["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    log.log(logging.INFO if code == EXIT_OK else logging.WARNING, "%s(%s)を終了: 終了コード %d(%s)%s",
+            trigger, STAGES[stage], code, record["status"], f" {record['error']}" if record.get("error") else "")
     record.setdefault("elapsed", round(time.time() - started, 1))
     record["exit_code"] = code
     try:
@@ -401,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="株価と会社指標を、ウォッチリスト・保有の銘柄から順に更新する。")
     parser.add_argument("--stage", choices=list(STAGES), default="all",
                         help="jp: 東証の分、us: 米国・金利・FX・コモディティ・暗号通貨の分、all: 全部(既定)")
+    parser.add_argument("--auto", action="store_true", help="自動取得(タスクスケジューラ)から動かした印(ログに書く)")
     parser.add_argument("--test", action="store_true", help="自己テスト(通信しない)")
     args = parser.parse_args(argv)
     # タスクスケジューラから pythonw(コンソールなし)で動かすと標準出力がないので、捨て先を用意する
@@ -411,7 +456,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.test:
         _self_test()
         return EXIT_OK
-    return run_stage(args.stage)
+    import core_log
+    core_log.setup("core_update")
+    return run_stage(args.stage, trigger="自動" if args.auto else "コマンド")
 
 
 def _self_test() -> None:

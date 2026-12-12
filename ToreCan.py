@@ -39,6 +39,7 @@
 
 import os
 import queue
+import logging
 import subprocess
 import sys
 import threading
@@ -52,6 +53,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import core_autofetch
+import core_log
 import core_fundamentals
 import core_gather
 import core_listup_stocks
@@ -69,13 +71,16 @@ from gui_chart import CONDITIONS, OSCILLATORS, TIMEFRAMES, chart_defaults
 from gui_help import attach as attach_help
 from gui_icons import icon
 from gui_theme import (
-    ACCENT, ACCENT_LIGHT, BACKGROUND, BORDER, CARD, PAD, PAD2, TEXT, TEXT_MUTED, WARNING, apply_theme, fonts,
+    ACCENT, ACCENT_LIGHT, BACKGROUND, BORDER, CARD, DANGER, PAD, PAD2, TEXT, TEXT_MUTED, WARNING, apply_theme,
+    fonts,
 )
 from gui_treemap import TreemapCanvas, TreemapItem
 
 APP_NAME = "ToreCan"
 HOME_LOCK = APP_DIR / "torecan.lock"
 LOG_DIR = APP_DIR / "logs"
+logger = logging.getLogger("ToreCan")
+LOG_LEVELS = {"すべて": None, "WARNING 以上": ("WARNING", "ERROR", "CRITICAL")}  # ログの画面のレベルの絞り込み
 TICK = 1000               # 見回りの間隔(ミリ秒)
 ASSET_CHECK_SECONDS = 5   # asset.json の更新を確かめる間隔(秒)
 EARLY_EXIT_SECONDS = 5    # 起動からこの秒数以内にエラーで終わったら、起動に失敗したとみなす
@@ -228,9 +233,11 @@ class IconRail(tk.Frame):
             )
         except OSError as e:
             log.close()
+            logger.error("%sを起動できません: %s", program.label, e)
             messagebox.showerror(APP_NAME, f"{program.label}を起動できません。\n{e}", parent=self)
             return
         self.running[program.key].append(Running(process, time.time(), log))
+        logger.info("%sを起動(%s%s)", program.label, program.script, f" {' '.join(args)}" if args else "")
         message = f"{program.label}を起動しました。"
         if program.key == "screening" and self.home.data_card.gathering:
             message += "データ更新の途中なので、一部の銘柄は前の日までのデータで判定されます。"
@@ -247,6 +254,7 @@ class IconRail(tk.Frame):
                     alive.append(item)
                     continue
                 item.log.close()
+                (logger.info if code == 0 else logger.warning)("%sを終了(終了コード %s)", program.label, code)
                 if code != 0 and time.time() - item.started < EARLY_EXIT_SECONDS:
                     self._report_failure(program)
             self.running[program.key] = alive
@@ -258,6 +266,8 @@ class IconRail(tk.Frame):
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
         except OSError:
             lines = []
+        logger.error("%sの起動に失敗(すぐに終了)。最後の出力: %s(全体は %s)", program.label,
+                     " / ".join(line.strip() for line in lines[-3:]), path)
         messagebox.showerror(
             APP_NAME, f"{program.label}の起動に失敗しました。\n\n" + "\n".join(lines) + f"\n\n(全体は {path} にあります)",
             parent=self,
@@ -297,6 +307,7 @@ class DataCard:
         self.update_button.pack(side="left")
         self.cancel_button = ttk.Button(line, text="中止", command=self.cancel_gather, state="disabled")
         self.cancel_button.pack(side="left", padx=(PAD, 0))
+        ttk.Button(line, text="ログを見る", command=lambda: LogDialog(self.home)).pack(side="right")
         self.progress = ttk.Progressbar(body, mode="determinate")
         self.progress.pack(side="top", fill="x", pady=(PAD, 0))
         ttk.Label(body, textvariable=self.result_var, style="CardMuted.TLabel", wraplength=300,
@@ -504,7 +515,7 @@ class DataCard:
             self.result_var.set("中止しました(取得済みの銘柄は保存されています)。")
         elif kind == "busy":
             self.result_var.set(message[1])
-        else:
+        else:  # 内容は core_update がログに残している(同じ文)
             self.result_var.set(f"データ更新でエラーが起きました: {message[1]}")
         self.check_status()
         self.home.asset_card.refresh()
@@ -1112,6 +1123,97 @@ class SettingsDialog(tk.Toplevel):
         self.destroy()
 
 
+# ---- ログ ----
+
+class LogDialog(tk.Toplevel):
+    """ログ(logs/torecan_YYYYMMDD.log。core_log.py)を見る画面。日付・並び順・レベルで絞り込む。"""
+
+    def __init__(self, home: "HomeApp"):
+        super().__init__(home)
+        self.home = home
+        self.title("ログ")
+        self.transient(home.winfo_toplevel())
+        self.geometry("1000x560")
+        self.files = {self._day_label(day): path for day, path in core_log.log_files()}
+        self.day_var = tk.StringVar(value=next(iter(self.files), ""))
+        self.order_var = tk.StringVar(value="新しい順")
+        self.level_var = tk.StringVar(value=next(iter(LOG_LEVELS)))
+        self.count_var = tk.StringVar()
+
+        bar = ttk.Frame(self, padding=(PAD2, PAD2, PAD2, PAD))
+        bar.pack(side="top", fill="x")
+        ttk.Label(bar, text="日付").pack(side="left")
+        self.day_box = ttk.Combobox(bar, textvariable=self.day_var, values=list(self.files), state="readonly",
+                                    width=18)
+        self.day_box.pack(side="left", padx=(4, PAD2))
+        for name in ("新しい順", "古い順"):
+            ttk.Radiobutton(bar, text=name, value=name, variable=self.order_var, command=self.show).pack(
+                side="left", padx=(0, PAD))
+        ttk.Label(bar, text="レベル").pack(side="left", padx=(PAD, 4))
+        for name in LOG_LEVELS:
+            ttk.Radiobutton(bar, text=name, value=name, variable=self.level_var, command=self.show).pack(
+                side="left", padx=(0, PAD))
+        ttk.Button(bar, text="ログフォルダを開く", command=self._open_folder).pack(side="right")
+        ttk.Button(bar, text="再読み込み", command=self.reload).pack(side="right", padx=(0, PAD))
+        self.day_var.trace_add("write", lambda *_: self.show())
+
+        frame = ttk.Frame(self, padding=(PAD2, 0, PAD2, 0))
+        frame.pack(side="top", fill="both", expand=True)
+        self.text = tk.Text(frame, wrap="none", font=("Consolas", 10), background=CARD, foreground=TEXT,
+                            relief="flat", highlightthickness=1, highlightbackground=BORDER)
+        bar_y = ttk.Scrollbar(frame, orient="vertical", command=self.text.yview)
+        bar_x = ttk.Scrollbar(frame, orient="horizontal", command=self.text.xview)
+        self.text.configure(yscrollcommand=bar_y.set, xscrollcommand=bar_x.set)
+        bar_y.pack(side="right", fill="y")
+        bar_x.pack(side="bottom", fill="x")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.text.tag_configure("WARNING", foreground=WARNING)
+        self.text.tag_configure("ERROR", foreground=DANGER)
+        self.text.tag_configure("CRITICAL", foreground=DANGER)
+        ttk.Label(self, textvariable=self.count_var, style="Muted.TLabel", padding=(PAD2, 4, PAD2, PAD)).pack(
+            side="top", anchor="w")
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<F5>", lambda e: self.reload())
+        self.show()
+
+    @staticmethod
+    def _day_label(day) -> str:
+        return f"{day:%Y-%m-%d}" + ("(今日)" if day == datetime.now().date() else "")
+
+    def reload(self) -> None:
+        """ファイルの一覧を読み直して、表示し直す(開いている間に書かれた分も出す)。"""
+        chosen = self.day_var.get()
+        self.files = {self._day_label(day): path for day, path in core_log.log_files()}
+        self.day_box.configure(values=list(self.files))
+        if chosen not in self.files:
+            self.day_var.set(next(iter(self.files), ""))
+        self.show()
+
+    def show(self) -> None:
+        path = self.files.get(self.day_var.get())
+        entries = core_log.read_lines(path) if path else []
+        wanted = LOG_LEVELS[self.level_var.get()]
+        shown = [e for e in entries if wanted is None or core_log.level_of(e) in wanted]
+        if self.order_var.get() == "新しい順":
+            shown.reverse()
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        for entry in shown:
+            self.text.insert("end", entry + "\n", core_log.level_of(entry))
+        self.text.configure(state="disabled")
+        if path is None:
+            self.count_var.set(f"ログはまだありません({core_log.LOG_DIR})")
+        else:
+            self.count_var.set(f"{len(shown):,} 件を表示(この日の全体 {len(entries):,} 件)  {path}")
+
+    def _open_folder(self) -> None:
+        try:
+            core_log.LOG_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(core_log.LOG_DIR)  # noqa: S606  エクスプローラーで開く(Windows)
+        except (OSError, AttributeError) as e:
+            messagebox.showerror(APP_NAME, f"ログフォルダを開けません: {core_log.LOG_DIR}\n{e}", parent=self)
+
+
 # ---- 全体 ----
 
 class HomeApp(tk.Frame):
@@ -1192,6 +1294,7 @@ class HomeApp(tk.Frame):
 
 
 def main() -> int:
+    core_log.setup("ToreCan")
     if not acquire_lock(HOME_LOCK):
         # ホームは 1 つだけ(データ更新を 2 か所から同時に行わないため)
         root = tk.Tk()
@@ -1199,9 +1302,17 @@ def main() -> int:
         messagebox.showinfo(APP_NAME, "ToreCan はすでに起動しています。", parent=root)
         root.destroy()
         return 1
+    logger.info("ToreCan v%s を起動", __version__)
     try:
         root = tk.Tk()
         apply_theme(root)
+
+        def report(kind, value, traceback):  # 画面の操作中の予期しないエラーも、ログに残す(表示は今までどおり)
+            logger.error("予期しないエラー: %s: %s", kind.__name__, value, exc_info=(kind, value, traceback))
+            default_report(kind, value, traceback)
+
+        default_report = root.report_callback_exception
+        root.report_callback_exception = report
         root.title(f"ToreCan v{__version__}")
         root.geometry("1200x760")
         root.minsize(1000, 640)
@@ -1211,6 +1322,7 @@ def main() -> int:
         root.mainloop()
     finally:
         release_lock(HOME_LOCK)
+        logger.info("ToreCan v%s を終了", __version__)
     return 0
 
 

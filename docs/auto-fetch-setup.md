@@ -90,6 +90,8 @@ Windows Update が夜中に再起動すると、サインインしていない�
 - **コマンドで(タスクを通さず、進み具合を見ながら)**: `python core_update.py --stage jp`(米国分は `--stage us`)
 
 終わったら、ホーム画面を開き直すと結果が出ます。結果のファイルは `logs/last_auto_fetch.json` です。
+もっと詳しい経過(いつ始まり、何が失敗し、アクセス制限で止まったかなど)は、ホームの「株価データ」の「ログを見る」で見られます
+(ファイルは `logs/torecan_YYYYMMDD.log`。自動取得の行には「自動」と付きます)。
 
 `python core_update.py` の終了コードは次のとおりです。
 

@@ -99,6 +99,8 @@ NOT_SUPPORTED = "会社指標は東証と米国の株式だけです(指数・�
 
 # 取得できなかった銘柄について yfinance が出すエラー表示を抑える(結果はこのプログラムで表示する)
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+log = logging.getLogger("core_fundamentals")
+BUSY_MESSAGE = "別の画面(コマンドラインの --all など)で会社指標を取得中のため、今回は取りませんでした"
 
 # 生データ層の決算書(保存する名前 -> yfinance の Ticker の属性。年次)
 STATEMENTS = {"income": "income_stmt", "balance": "balance_sheet", "cashflow": "cashflow"}
@@ -715,6 +717,44 @@ class FetchResult:
 def fetch_and_save(codes: list[str], workers: int = WORKERS, directory: Path | None = None,
                    on_progress: Callable[[int, int], None] | None = None,
                    cancel: threading.Event | None = None) -> FetchResult:
+    """銘柄をまとめて取得し、1 銘柄ずつすぐ保存する(中断しても、それまでの分は残る)。結果はログにも残す。
+
+    くわしくは _fetch_and_save。
+    """
+    try:
+        result = _fetch_and_save(codes, workers, directory, on_progress, cancel)
+    except KeyboardInterrupt:
+        log.warning("会社指標の取得を中断しました(%s 銘柄の途中)", f"{len(codes):,}")
+        raise
+    log_fetch_result(result, len(codes))
+    return result
+
+
+def log_fetch_result(result: FetchResult, total: int) -> None:
+    """会社指標の取得の結果をログに残す。失敗は理由ごとにまとめる(銘柄は理由ごとに 10 個まで)。"""
+    if not total:
+        return
+    if result.cancelled:
+        log.info("会社指標の取得を中止: %s 銘柄中 %s 銘柄を保存", f"{total:,}", f"{result.saved:,}")
+    elif result.stopped:  # アクセス制限などは WARNING。別の取得(--all など)が動いていて取らなかっただけなら INFO
+        level = logging.INFO if result.stopped.startswith(BUSY_MESSAGE) else logging.WARNING
+        log.log(level, "会社指標の取得を止めました: %s(%s 銘柄中 %s 銘柄を保存)", result.stopped, f"{total:,}",
+                f"{result.saved:,}")
+    else:
+        log.info("会社指標を取得: %s 銘柄中 %s 銘柄を保存、失敗 %s", f"{total:,}", f"{result.saved:,}",
+                 f"{len(result.failures):,}")
+    if result.failures:
+        by_reason: dict[str, list[str]] = {}
+        for f in result.failures:
+            by_reason.setdefault(f.error or "理由不明", []).append(f.code)
+        parts = [f"{reason}({len(found):,}): {' '.join(found[:10])}{' ほか' if len(found) > 10 else ''}"
+                 for reason, found in sorted(by_reason.items(), key=lambda item: -len(item[1]))]
+        log.warning("会社指標の取得に失敗 %s 銘柄 — %s", f"{len(result.failures):,}", " / ".join(parts))
+
+
+def _fetch_and_save(codes: list[str], workers: int = WORKERS, directory: Path | None = None,
+                    on_progress: Callable[[int, int], None] | None = None,
+                    cancel: threading.Event | None = None) -> FetchResult:
     """銘柄をまとめて取得し、1 銘柄ずつすぐ保存する(中断しても、それまでの分は残る)。
 
     アクセス制限が続いたら、残りは取らずに止める(stopped に理由)。制限で取れなかった銘柄は保存しないので、
@@ -725,7 +765,7 @@ def fetch_and_save(codes: list[str], workers: int = WORKERS, directory: Path | N
     if not codes:
         return FetchResult()
     if not acquire_lock(FUNDAMENTALS_LOCK):
-        return FetchResult(stopped="別の画面(コマンドラインの --all など)で会社指標を取得中のため、今回は取りませんでした")
+        return FetchResult(stopped=BUSY_MESSAGE)
     saved, failures, total = 0, [], len(codes)
     pool = ThreadPoolExecutor(max_workers=max(1, workers))
 
@@ -941,8 +981,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         print(status())
         return 0
+    import core_log  # コマンドラインで取得するときは、ログにも残す
+    core_log.setup("core_fundamentals")
     if args.all:
         codes = refresh_order(listed_stock_codes(), refresh_days=args.days)
+        log.info("コマンドラインの --all で会社指標を取得: %s 銘柄", f"{len(codes):,}")
         print(f"取得する銘柄: {len(codes)} 件(同時に {WORKERS} 銘柄)", flush=True)
     elif args.codes:
         codes = list(dict.fromkeys(args.codes))
