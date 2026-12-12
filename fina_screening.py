@@ -10,6 +10,10 @@
     シグナル    直近 N 本以内(新鮮さ。N は画面で決める)に、どれか 1 つが点灯した
     フィルター  最新の足で、すべて成り立っている(除外の行は成り立っていない)
     シグナルの行がないときは、フィルターだけで判定する(今の状態で銘柄を探す)
+    財務条件    会社指標(PER・自己資本比率など)が、すべて条件を満たす。保存した決算(core_fundamentals)と
+                日足の最新の終値から、その場で計算する(計算方法の設定は使わない)。決算が保存されていない銘柄・
+                値が出ない銘柄(赤字の PER、銀行などの EV/EBITDA)は合わない扱い。決算はシグナル・フィルターに
+                合った銘柄だけ読む(全銘柄の決算を読むのは、財務条件だけのとき)
 
 プリセット:
     組み込み      core_strategies.BUILTIN_SETS
@@ -60,7 +64,7 @@ import sys
 import threading
 import tkinter as tk
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from tkinter import messagebox, simpledialog, ttk
 
@@ -68,6 +72,7 @@ import numpy as np
 import pandas as pd
 
 from core_condition import CONDITIONS
+from core_fundamentals import is_target, screening_values
 from core_gather import APP_DIR, csv_path_for, load_saved
 from core_markets import COMMODITY, CRYPTO, FX, JP, US, US_INDEX_MARKET, display_code, format_price, market_of
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
@@ -176,7 +181,8 @@ class Judgement:
     change: float = math.nan          # 前日比(%)
     matched: bool = False             # 条件セットに合ったか
     signals: tuple[SignalHit, ...] = ()  # 点灯したシグナル(合図の日の新しい順)
-    reasons: tuple[str, ...] = ()     # フィルターの根拠(最新の足の note)
+    reasons: tuple[str, ...] = ()     # フィルターの根拠(最新の足の note)と、財務条件の値
+    no_fundamentals: bool = False     # 財務条件を調べようとして、決算が保存されていなかった
     error: str = ""                   # 判定できなかった理由。判定できたら空
 
     @property
@@ -217,7 +223,17 @@ def judge(condition_set: ConditionSet, code: str) -> Judgement:
             for row, frame in zip(condition_set.filters, frames[len(condition_set.signals):]):
                 note = "" if row.exclude or "note" not in frame else str(frame["note"].iloc[-1])
                 reasons.append(f"{'除外(当てはまらず)' if row.exclude else '条件'}: {row.label} {note}".rstrip())
-        return Judgement(**base, matched=matched, signals=tuple(signals), reasons=tuple(reasons))
+        no_fundamentals = False
+        if matched and condition_set.fundamentals:  # 決算は、ほかの条件に合った銘柄だけ読む
+            values = screening_values(code, base["close"])
+            no_fundamentals = values is None and is_target(code)  # ETF・REIT などは数えない
+            for row in condition_set.fundamentals:
+                value = None if values is None else values.get(row.metric)
+                matched = matched and row.check(value)
+                shown = "—" if value is None else f"{value:,.1f}{' 倍' if row.unit == '倍' else '%'}"
+                reasons.append(f"財務: {row.name} {shown}({row.label.removeprefix(row.name + ' ')})")
+        return Judgement(**base, matched=matched, signals=tuple(signals), reasons=tuple(reasons),
+                         no_fundamentals=no_fundamentals)
     except Exception as e:  # noqa: BLE001  壊れた CSV など、理由を問わず次の銘柄へ進む
         return Judgement(code, error=f"{type(e).__name__}: {e}")
 
@@ -311,7 +327,8 @@ class ScreeningFrame(ttk.Frame):
         ttk.Label(parent, textvariable=self.description_var, style="Muted.TLabel", wraplength=PANEL_WIDTH - 24,
                   justify="left").pack(side="top", fill="x", pady=(4, 0))
 
-        self.editor = ConditionSetEditor(parent, on_change=self._on_rows_changed, wraplength=PANEL_WIDTH - 190)
+        self.editor = ConditionSetEditor(parent, on_change=self._on_rows_changed, wraplength=PANEL_WIDTH - 190,
+                                         with_fundamentals=True)
         self.editor.pack(side="top", fill="x", pady=(PAD, 0))
 
         options = ttk.Frame(parent)
@@ -347,7 +364,7 @@ class ScreeningFrame(ttk.Frame):
     def _load_preset(self):
         """選んだプリセットを、条件の行に展開する。"""
         preset = self._preset(self.preset_var.get())
-        self.editor.set_rows(preset.signals, preset.filters)
+        self.editor.set_rows(preset.signals, preset.filters, preset.fundamentals)
         self.freshness_var.set(preset.freshness_days)
         self._show_description()
 
@@ -376,14 +393,15 @@ class ScreeningFrame(ttk.Frame):
         if not 1 <= freshness <= MAX_FRESHNESS:
             messagebox.showerror("fina_screening", f"新鮮さは 1 - {MAX_FRESHNESS} の整数で入力してください。", parent=self)
             return None
-        return ConditionSet(name, tuple(self.editor.signals), tuple(self.editor.filters), freshness)
+        return ConditionSet(name, tuple(self.editor.signals), tuple(self.editor.filters), freshness,
+                            tuple(self.editor.fundamentals))
 
     def _save_preset(self):
         """今の条件セットに名前を付けて保存する(ユーザープリセット)。同じ名前なら上書きを確かめる。"""
         current = self.condition_set()
         if current is None:
             return
-        if not current.signals and not current.filters:
+        if current.empty:
             messagebox.showinfo("fina_screening", "保存する条件がありません。", parent=self)
             return
         name = simpledialog.askstring("条件セットを保存", "名前", parent=self)
@@ -394,7 +412,7 @@ class ScreeningFrame(ttk.Frame):
         if name in names and not messagebox.askyesno(
                 "fina_screening", f"「{name}」はもうあります。上書きしますか?", parent=self):
             return
-        preset = ConditionSet(name, current.signals, current.filters, current.freshness_days)
+        preset = replace(current, name=name)
         presets = [p for p in self.user_presets if p.name != name] + [preset]
         try:
             save_user_presets(presets)
@@ -505,8 +523,9 @@ class ScreeningFrame(ttk.Frame):
         condition_set = self.condition_set(self.preset_var.get())
         if condition_set is None:
             return
-        if not condition_set.signals and not condition_set.filters:
-            messagebox.showinfo("fina_screening", "シグナルかフィルターを 1 つ以上足してください。", parent=self)
+        if condition_set.empty:
+            messagebox.showinfo("fina_screening", "シグナル・フィルター・財務条件のどれかを 1 つ以上足してください。",
+                                parent=self)
             return
         codes = market_codes(self.listed, self.market_var.get())
         if not codes:
@@ -639,7 +658,7 @@ class ScreeningFrame(ttk.Frame):
                 *self._mark_values(j.code),
                 display_code(j.code),
                 self._listed_value(j.code, "銘柄名"),
-                "、".join(s.label for s in j.signals) or "(フィルターのみ)",
+                "、".join(s.label for s in j.signals) or self._no_signal_text(),
                 f"{j.signal_date:%Y-%m-%d}",
                 format_price(j.code, j.close),  # 東証は円、米国はドル($)、FX はレート(3・5 桁)
                 "" if math.isnan(j.change) else f"{j.change:+.2f}%",
@@ -668,9 +687,13 @@ class ScreeningFrame(ttk.Frame):
 
     def _thumb_item(self, j: Judgement) -> ThumbItem:
         """サムネイルの格子の 1 銘柄(銘柄名・コード、点灯したシグナルと合図の日)。"""
-        signals = "、".join(s.label for s in j.signals) or "(フィルターのみ)"
+        signals = "、".join(s.label for s in j.signals) or self._no_signal_text()
         return ThumbItem(j.code, f"{self._listed_value(j.code, '銘柄名')}({display_code(j.code)})",
                          f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}")
+
+    def _no_signal_text(self) -> str:
+        """シグナルの行がない条件セットで、シグナルの列に出す文字。"""
+        return "(フィルターのみ)" if self.scanned is None or self.scanned.filters else "(財務条件のみ)"
 
     def _mark_values(self, code: str) -> tuple[str, str, str]:
         """一覧の印の列に出す文字(ハート・いいね・読み)。"""
@@ -692,7 +715,8 @@ class ScreeningFrame(ttk.Frame):
         failed = len(self.results) - len(judged) - missing
         notes = [
             f"{label} {count} 銘柄"
-            for label, count in (("データが古い", stale), ("データなし", missing), ("判定に失敗", failed))
+            for label, count in (("データが古い", stale), ("データなし", missing), ("判定に失敗", failed),
+                                 ("決算が未保存で財務条件に合わず", sum(j.no_fundamentals for j in judged)))
             if count
         ]
         return text + ("\n" + "、".join(notes) if notes else "")

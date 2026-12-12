@@ -1,6 +1,7 @@
 """ToreCan の株価データを AI(Claude Code / Claude Desktop など)から読めるようにする MCP サーバー(基礎版)。
 
-stock_database の銘柄別 CSV(日足)と、listed_stocks の銘柄一覧を読むだけで、書き込みや新しいデータの取得はしない。
+stock_database の銘柄別 CSV(日足)と、listed_stocks の銘柄一覧、fundamentals_database の決算(会社指標の材料)を
+読むだけで、書き込みや新しいデータの取得はしない。
 トランスポートは stdio。画面(tkinter)は使わないので、画面のないところでも動く。
 
 起動:
@@ -11,6 +12,7 @@ stock_database の銘柄別 CSV(日足)と、listed_stocks の銘柄一覧を読
     get_price_history 直近 N 営業日の日足(古い順)
     search_stock      銘柄名・コードの一部で銘柄を探す(東証・米国・金利・FX・コモディティ・暗号通貨)
     get_data_status   データ全体の最終日と収録銘柄数(東証・米国・金利・FX・コモディティ・暗号通貨)
+    get_fundamentals  会社指標(PER・PBR・ROE など)と、直近の年次決算の要約(東証・米国の株式。保存済みの分だけ)
 
 東証の銘柄は "7716"、米国株・米国指数は "U_AAPL"・"U_GSPC" の形(core_markets.py の銘柄キー)。
 米国は "AAPL"・"^GSPC"・"BRK.B" の形でも受け付ける(同じ形の東証のコードに株価データがあれば東証を優先)。
@@ -40,6 +42,9 @@ from pathlib import Path
 import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
+from core_fundamentals import (
+    NOT_SUPPORTED, SOURCES, ev_applicable_code, is_target, load_fundamentals, metrics as fundamental_metrics, supported,
+)
 from core_gather import STOCK_DATABASE_DIR, csv_path_for, data_status, latest_listed_stocks_csv, load_saved
 from core_markets import (
     COMMODITIES, COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_PREFIX, RATE_US, RATES, US, commodity_unit, crypto_name,
@@ -77,6 +82,8 @@ server = MCPServer(
         "暗号通貨は UTC の日付で週末の足もあり、出来高は null です。"
         "銘柄が分からないときは search_stock で探してください。価格の通貨は結果の currency(JPY・USD。指数・金利は null)です。"
         "数字にはいつの値かを表す日付が付いています。最新のデータの日付は get_data_status で確かめられます(市場ごと)。"
+        "会社指標(PER・PBR・ROE・自己資本比率など)と直近の年次決算の要約は get_fundamentals で読めます"
+        "(東証・米国の株式で、ToreCan に決算が保存してある銘柄だけ)。"
     ),
 )
 
@@ -366,6 +373,82 @@ def search_stock(query: str) -> dict:
         "count": len(found),
         "stocks": [{"code": s.code, "ticker": display_code(s.code), "name": s.name, "market": s.market,
                     "currency": currency_of(s.code)} for s in found],
+    }
+
+
+# 会社指標の単位(倍・%。時価総額・EV は決算の通貨の金額)
+FUNDAMENTAL_UNITS = {
+    "per": "倍", "per_avg3": "倍", "forward_per": "倍", "pbr": "倍", "psr": "倍", "ev_sales": "倍", "ev_ebitda": "倍",
+    "roe": "%", "equity_ratio": "%", "operating_margin": "%", "dividend_yield": "%", "revenue_growth": "%",
+}
+ANNUAL_SUMMARY = ("revenue", "operating_income", "net_income", "equity", "total_assets")  # 決算の要約に出す項目
+
+
+def _number(value, digits: int = 2):
+    """JSON 用の数値(None・NaN は None)。"""
+    if value is None or value != value:
+        return None
+    return round(float(value), digits)
+
+
+@server.tool(description=(
+    "銘柄の会社指標(PER・平均EPS PER(3年)・予想PER・PBR・PSR・EV/売上・EV/EBITDA・ROE・自己資本比率・営業利益率・"
+    "配当利回り・売上高成長率・時価総額・EV)と、直近の年次決算の要約(売上高・営業利益・純利益・自己資本・総資産、"
+    "決算期末)を返す。対象は東証と米国の株式(指数・ETF・金利・FX などは対象外)。"
+    "ToreCan に保存してある決算だけを読み、新しく取得はしない(保存がない銘柄はエラー)。"
+    "code は銘柄コード(例: \"7203\"。米国は \"U_AAPL\"・\"AAPL\")。"
+    "source は計算方法: \"local\"(既定。保存した年次決算と日足の最新の終値から計算。price・price_date が使った株価)、"
+    "\"yahoo\"(決算を取得したときの Yahoo Finance の値。直近 12 か月の利益などによる。平均EPS PER・自己資本比率・"
+    "売上高成長率は local と同じ)。単位は metric_units(倍・%)。金額(時価総額・EV・決算)は currency の通貨。"
+    "銀行・保険・証券・REIT などは EV 系が null(ev_applicable が false)。値が出せない指標(赤字の PER など)も null。"
+    "fetched_at は決算を取得した日時、period_end は使った決算期末。"
+))
+@tool_guard
+def get_fundamentals(code: str, source: str = "local") -> dict:
+    """会社指標と直近の年次決算の要約を返す(説明は server.tool の description)。"""
+    code = normalize_code(code)
+    if source not in SOURCES:
+        raise ToolFailure(f"source は {' か '.join(repr(s) for s in SOURCES)} で指定してください: {source!r}")
+    if not supported(code):
+        raise ToolFailure(f"{code}: {NOT_SUPPORTED}")
+    f = load_fundamentals(code)
+    if f is None or not f.annual:
+        name = stock_name(code)
+        if name and not is_target(code):
+            raise ToolFailure(f"{code}({name})は会社指標の対象外です(決算書のない ETF・REIT・出資証券などと、"
+                              "PRO Market の銘柄)")
+        raise ToolFailure(f"{code}{f'({name})' if name else ''}の決算が ToreCan に保存されていません"
+                          "(取得はホーム画面の「データの更新」か python core_fundamentals.py で行います)")
+    daily = load_saved(csv_path_for(code))
+    daily = None if daily is None else daily.dropna(subset=["Close"])
+    close, close_date = (None, "") if daily is None or daily.empty else (
+        float(daily["Close"].iloc[-1]), f"{daily.index[-1]:%Y-%m-%d}")
+    result = fundamental_metrics(f, close, source, close_date)
+    values = dict(result.values)
+    applicable = ev_applicable_code(code)
+    if not applicable:
+        values["ev_sales"] = values["ev_ebitda"] = None
+    latest = f.latest
+    return {
+        "code": code,
+        "name": stock_name(code),
+        "currency": f.currency,
+        "price": None if close is None else price(close),
+        "price_date": close_date or None,
+        "source": result.source,
+        "as_of": result.as_of or None,  # local は株価の日付、yahoo は Yahoo の値を取得した日時
+        "metrics": {key: _number(values.get(key)) for key in FUNDAMENTAL_UNITS},
+        "metric_units": FUNDAMENTAL_UNITS,
+        "market_cap": _number(values.get("market_cap"), 0),
+        "ev": _number(values.get("ev"), 0) if applicable else None,
+        "ev_applicable": applicable,
+        "latest_annual": {
+            "period_end": latest.end,
+            **{key: _number(latest.item(key), 0) for key in ANNUAL_SUMMARY},
+        },
+        "annual_periods": [p.end for p in f.annual],
+        "fetched_at": f.fetched_at,
+        "fetch_error": f.error or None,  # 最後の取得で失敗していれば、その理由(値は前回の分)
     }
 
 

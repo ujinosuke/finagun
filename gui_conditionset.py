@@ -7,6 +7,7 @@ fina_screening.py の条件パネルで使う(将来は fina_bktest.py のスト
                         各行は「文として読める表示」と［編集］［削除］(フィルターは「除外」のチェックも)
     ask_condition_row   条件 1 行を選ぶ・直す小さなダイアログ。
                         パラメータの入力欄は、コンディションの Param の宣言から作る
+    ask_fundamental_row 財務条件 1 行(指標・以上/以下・値)を選ぶ・直す小さなダイアログ
 """
 
 import tkinter as tk
@@ -14,7 +15,7 @@ from collections.abc import Callable
 from tkinter import messagebox, ttk
 
 from core_condition import CONDITION_TYPES
-from core_strategies import ConditionRow
+from core_strategies import FUNDAMENTAL_BOUNDS, FUNDAMENTAL_METRICS, ConditionRow, FundamentalRow
 from gui_help import attach as attach_help
 from gui_theme import PAD
 
@@ -104,15 +105,81 @@ def ask_condition_row(parent, title: str, row: ConditionRow | None = None,
     return result[0] if result else None
 
 
-class ConditionSetEditor(ttk.Frame):
-    """シグナルの行とフィルターの行を編集する部品。on_change は行が変わるたびに呼ばれる。"""
+def ask_fundamental_row(parent, title: str, row: FundamentalRow | None = None) -> FundamentalRow | None:
+    """財務条件 1 行を入力してもらう。row を渡すとその内容で始める。取り消しなら None。"""
+    window = tk.Toplevel(parent)
+    window.title(title)
+    window.transient(parent.winfo_toplevel())
+    window.resizable(False, False)
+    frame = ttk.Frame(window, padding=12)
+    frame.pack(fill="both", expand=True)
 
-    def __init__(self, master, on_change: Callable[[], None] | None = None, wraplength: int = 300):
+    names = {spec[0]: key for key, spec in FUNDAMENTAL_METRICS.items()}  # 表示名 -> 指標のキー
+    bounds = {label: key for key, label in FUNDAMENTAL_BOUNDS.items()}  # 以上・以下 -> 向き
+    metric = row.metric if row else next(iter(FUNDAMENTAL_METRICS))
+    metric_var = tk.StringVar(value=FUNDAMENTAL_METRICS[metric][0])
+    value_var = tk.StringVar(value=f"{row.value:g}" if row else "")
+    bound_var = tk.StringVar(value=FUNDAMENTAL_BOUNDS[row.bound if row else FUNDAMENTAL_METRICS[metric][2]])
+    unit_var = tk.StringVar(value=FUNDAMENTAL_METRICS[metric][1])
+
+    ttk.Label(frame, text="指標").grid(row=0, column=0, sticky="w", pady=(0, 4))
+    metric_box = ttk.Combobox(frame, textvariable=metric_var, values=list(names), state="readonly", width=22)
+    metric_box.grid(row=0, column=1, columnspan=3, sticky="w", pady=(0, 4))
+    attach_help(metric_box, lambda: FUNDAMENTAL_METRICS[names[metric_var.get()]][3])
+    ttk.Label(frame, text="値").grid(row=1, column=0, sticky="w")
+    entry = ttk.Entry(frame, textvariable=value_var, width=10)
+    entry.grid(row=1, column=1, sticky="w")
+    ttk.Label(frame, textvariable=unit_var).grid(row=1, column=2, sticky="w", padx=(4, 4))
+    ttk.Combobox(frame, textvariable=bound_var, values=list(bounds), state="readonly", width=5).grid(
+        row=1, column=3, sticky="w")
+    ttk.Label(frame, text="決算が保存されていない銘柄・値が出ない銘柄は、条件に合わない扱いです。",
+              style="Muted.TLabel").grid(row=2, column=0, columnspan=4, sticky="w", pady=(PAD, 0))
+
+    def on_metric(_event=None):
+        """指標を変えたら、単位と、その指標のふつうの向き(PER は以下、ROE は以上など)にする。"""
+        spec = FUNDAMENTAL_METRICS[names[metric_var.get()]]
+        unit_var.set(spec[1])
+        bound_var.set(FUNDAMENTAL_BOUNDS[spec[2]])
+
+    metric_box.bind("<<ComboboxSelected>>", on_metric)
+    result: list[FundamentalRow] = []
+
+    def accept(_event=None):
+        text = value_var.get().strip()
+        try:
+            result.append(FundamentalRow(names[metric_var.get()], bounds[bound_var.get()], float(text)))
+        except ValueError:
+            messagebox.showerror(title, f"値は数で入力してください: {text}", parent=window)
+            return
+        window.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=3, column=0, columnspan=4, sticky="e", pady=(12, 0))
+    ttk.Button(buttons, text="OK", style="Accent.TButton", command=accept).pack(side="left")
+    ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=(4, 0))
+    window.bind("<Return>", accept)
+    window.bind("<Escape>", lambda e: window.destroy())
+    entry.focus_set()
+    window.grab_set()
+    window.wait_window()
+    return result[0] if result else None
+
+
+class ConditionSetEditor(ttk.Frame):
+    """シグナルの行とフィルターの行(with_fundamentals なら財務条件の行も)を編集する部品。
+
+    on_change は行が変わるたびに呼ばれる。財務条件はスクリーニングだけで使う(バックテストには出さない)。
+    """
+
+    def __init__(self, master, on_change: Callable[[], None] | None = None, wraplength: int = 300,
+                 with_fundamentals: bool = False):
         super().__init__(master)
         self.on_change = on_change
         self.wraplength = wraplength
         self.signals: list[ConditionRow] = []
         self.filters: list[ConditionRow] = []
+        self.fundamentals: list[FundamentalRow] = []
+        self.fundamental_rows: ttk.Frame | None = None
         self.enabled = True
         self.buttons: list[ttk.Widget] = []  # 実行中に押せなくする部品
 
@@ -136,10 +203,21 @@ class ConditionSetEditor(ttk.Frame):
         add = ttk.Button(self.filter_box, text="＋ フィルターを追加", command=lambda: self._add(True))
         add.pack(side="top", anchor="w", pady=(4, 0))
         self.buttons.append(add)
+
+        if with_fundamentals:
+            label = ttk.Label(self, text="財務条件(すべて満たす。決算と最新の終値で調べる)")
+            attach_help(label, "fundamental_condition")
+            box = ttk.LabelFrame(self, labelwidget=label, padding=(PAD, 4))
+            box.pack(side="top", fill="x", pady=(PAD, 0))
+            self.fundamental_rows = ttk.Frame(box)
+            self.fundamental_rows.pack(side="top", fill="x")
+            add = ttk.Button(box, text="＋ 財務条件を追加", command=self._add_fundamental)
+            add.pack(side="top", anchor="w", pady=(4, 0))
+            self.buttons.append(add)
         self._render()
 
-    def set_rows(self, signals, filters) -> None:
-        self.signals, self.filters = list(signals), list(filters)
+    def set_rows(self, signals, filters, fundamentals=()) -> None:
+        self.signals, self.filters, self.fundamentals = list(signals), list(filters), list(fundamentals)
         self._render()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -162,6 +240,22 @@ class ConditionSetEditor(ttk.Frame):
 
     def _delete(self, is_filter: bool, n: int):
         del (self.filters if is_filter else self.signals)[n]
+        self._changed()
+
+    def _add_fundamental(self):
+        row = ask_fundamental_row(self, "財務条件を追加")
+        if row is not None:
+            self.fundamentals.append(row)
+            self._changed()
+
+    def _edit_fundamental(self, n: int):
+        row = ask_fundamental_row(self, "財務条件を編集", self.fundamentals[n])
+        if row is not None:
+            self.fundamentals[n] = row
+            self._changed()
+
+    def _delete_fundamental(self, n: int):
+        del self.fundamentals[n]
         self._changed()
 
     def _toggle_exclude(self, n: int, var: tk.BooleanVar):
@@ -202,3 +296,18 @@ class ConditionSetEditor(ttk.Frame):
                                   style="Warning.TLabel" if row.exclude else "TLabel")
                 label.pack(side="left", anchor="w")
                 attach_help(label, CONDITION_TYPES[row.condition].term)  # その行のコンディションの説明
+        if self.fundamental_rows is not None:
+            for child in self.fundamental_rows.winfo_children():
+                child.destroy()
+            if not self.fundamentals:
+                ttk.Label(self.fundamental_rows, text="なし", style="Muted.TLabel").pack(side="top", anchor="w")
+            for n, row in enumerate(self.fundamentals):
+                line = ttk.Frame(self.fundamental_rows)
+                line.pack(side="top", fill="x", pady=1)
+                ttk.Button(line, text="削除", width=5, state=state,
+                           command=lambda i=n: self._delete_fundamental(i)).pack(side="right")
+                ttk.Button(line, text="編集", width=5, state=state,
+                           command=lambda i=n: self._edit_fundamental(i)).pack(side="right", padx=(4, 2))
+                label = ttk.Label(line, text=row.label, wraplength=self.wraplength, justify="left")
+                label.pack(side="left", anchor="w")
+                attach_help(label, row.term)

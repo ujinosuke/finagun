@@ -149,6 +149,8 @@ def _code_key(code: str) -> str:
         return " ".join([key, key.replace("/", "")] + ([normalize(yahoo_ticker(code))] if is_crypto(code) else []))
     if is_commodity(code):  # "gc gc=f"
         return f"{key} {normalize(yahoo_ticker(code))}"
+    if code.startswith("U_"):  # 米国は銘柄キー "u_brk-b" と、ピリオドの形 "brk.b" でも当たるように
+        return " ".join([key, normalize(code)] + ([key.replace("-", ".")] if "-" in key else []))
     return key
 
 

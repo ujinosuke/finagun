@@ -38,7 +38,8 @@
     数値表: 実額 / 前期比 / 営業利益率。
 
 米国株・米国指数(U_AAPL・U_GSPC など。core_markets.py)も同じグループに入れて比べられる。
-株価は米国株は $、指数はポイントで出す。米国のバリュエーション・財務・業績は今は出さない(「—」)。
+株価は米国株は $、指数はポイントで出す。米国株のバリュエーション・財務・業績も東証と同じに出す
+(時価総額は億ドルで、$ を付ける。業績推移の金額はドル)。指数・FX などは「—」。
 売買代金は円の列なので、米国の銘柄は「—」(円換算はしない)。騰落率・トレンド・値動き・相関は
 通貨によらない比率なので、そのまま比べられる(ベンチマークに ^GSPC・^IXIC も選べる)。
 
@@ -106,13 +107,13 @@ from core_settings import (
     FUNDAMENTALS_SOURCES, app_title, load_settings, profit_colors, settings_exist, update_settings,
 )
 from core_compare import (
-    BENCHMARK_CHOICES, BENCHMARKS, CORRELATION_PERIODS, ITEMS, NO_BENCHMARK, US_NOT_SUPPORTED, Correlation,
+    BENCHMARK_CHOICES, BENCHMARKS, CORRELATION_PERIODS, ITEMS, NO_BENCHMARK, Correlation,
     Financials, TechMetrics, aligned_years, benchmark_label, beta, cagr, correlation_matrix, drop_glitches,
     financials_from, growth, indexed, technical_metrics,
 )
 from core_fundamentals import (
-    Fundamentals, Metrics, RateLimited, ev_applicable, fetch_fundamentals, load_fundamentals, metrics,
-    save_fundamentals,
+    NOT_SUPPORTED, Fundamentals, Metrics, RateLimited, ev_applicable, fetch_fundamentals, load_fundamentals,
+    metrics, save_fundamentals, supported,
 )
 from core_asset_value import HoldingInfo, asset_mtime, load_holdings
 from core_gather import BASE_DIR, csv_path_for, load_saved, resolve_code
@@ -144,7 +145,7 @@ COLUMNS = {
     "code": ("コード", 64, "center"),
     "market": ("市場", 90, "center"),
     "price": ("株価", 90, "e"),
-    "market_cap": ("時価総額(億円)", 110, "e"),
+    "market_cap": ("時価総額(億)", 110, "e"),  # 東証は億円、米国株は億ドル($ を付けて出す)
     "ev_rev": ("EV/Rev", 84, "e"),
     "ev_ebitda": ("EV/EBITDA", 92, "e"),
     "per": ("PER(実績)", 84, "e"),
@@ -306,7 +307,7 @@ EXCEL_SUMMARY_FILL = "EEF1F5"  # 集計の行の背景(画面と同じ)
 
 
 def excel_value(column: str, value: float | None):
-    """Excel のセルに入れる値。時価総額は億円、% の列は割合(2.92% なら 0.0292)にする。"""
+    """Excel のセルに入れる値。時価総額は億(東証は億円、米国株は億ドル)、% の列は割合(2.92% なら 0.0292)にする。"""
     if value is None:
         return None
     if column == "market_cap":
@@ -880,14 +881,19 @@ class CompareApp(ttk.Frame):
         return (local if column == "market_cap" else chosen).values.get(METRIC_KEYS[column])
 
     def ev_applicable(self, code: str) -> bool:
-        """EV 系の列を出す業種か(銘柄一覧の 33 業種区分・市場・商品区分で判定)。"""
+        """EV 系の列を出す業種か(東証は 33 業種区分・市場・商品区分、米国株は 17 業種区分の列の GICS サブ業種)。"""
         listed = self.listed
-        sector = listed["33業種区分"].get(code) if "33業種区分" in listed else None
-        return ev_applicable(sector, listed["市場・商品区分"].get(code))
+
+        def column(name: str):
+            return listed[name].get(code) if name in listed else None
+
+        if market_of(code) is JP:
+            return ev_applicable(column("33業種区分"), column("市場・商品区分"))
+        return ev_applicable(None, column("市場・商品区分"), column("17業種区分"))
 
     def metrics_of(self, code: str) -> tuple[Metrics, Metrics] | None:
-        """会社指標の (その場計算, 選んでいる計算方法) の結果。東証以外・ストアにない銘柄は None。"""
-        if market_of(code) is not JP:
+        """会社指標の (その場計算, 選んでいる計算方法) の結果。対象外(指数・FX など)・ストアにない銘柄は None。"""
+        if not supported(code):
             return None
         if code not in self.metric_cache:
             fundamentals = self.funds.get(code)
@@ -902,8 +908,8 @@ class CompareApp(ttk.Frame):
         return self.metric_cache[code]
 
     def fund_state(self, code: str) -> str:
-        """会社指標の列に出す状態(取得中・取得失敗)。値を出せる銘柄・東証以外は ""。"""
-        if market_of(code) is not JP:
+        """会社指標の列に出す状態(取得中・取得失敗)。値を出せる銘柄・対象外(指数・FX など)は ""。"""
+        if not supported(code):
             return ""
         fundamentals = self.funds.get(code)
         if fundamentals is not None and fundamentals.annual:
@@ -943,9 +949,9 @@ class CompareApp(ttk.Frame):
         stale = []
         for code in codes:
             self.metric_cache.pop(code, None)
-            if market_of(code) is not JP:  # 東証以外は今は出さない
+            if not supported(code):  # 指数・金利・FX・コモディティ・暗号通貨は会社指標がない
                 self.funds[code] = None
-                self.financials[code] = Financials(code, [], market_of(code).currency, "", US_NOT_SUPPORTED)
+                self.financials[code] = Financials(code, [], market_of(code).currency, "", NOT_SUPPORTED)
                 continue
             fundamentals = load_fundamentals(code)
             self.funds[code] = fundamentals
@@ -955,9 +961,9 @@ class CompareApp(ttk.Frame):
         self.fetch(stale)
 
     def fetch(self, codes: list[str]) -> None:
-        """会社指標を、取得用のスレッドで yfinance から取得して保存する(取得中・東証以外の銘柄は除く)。"""
+        """会社指標を、取得用のスレッドで yfinance から取得して保存する(取得中・対象外の銘柄は除く)。"""
         for code in codes:
-            if code in self.pending or market_of(code) is not JP:
+            if code in self.pending or not supported(code):
                 continue
             self.pending.add(code)
             future = self.pool.submit(fetch_store, code)
@@ -1028,7 +1034,7 @@ class CompareApp(ttk.Frame):
         if self.pending:
             text += f"(会社指標を取得中: 残り {len(self.pending)} 銘柄)"
         lines.append(text)
-        failed = [c for c in self.codes if market_of(c) is JP and self.fund_error(c)]
+        failed = [c for c in self.codes if supported(c) and self.fund_error(c)]
         if failed:
             reasons = "、".join(f"{c}: {self.fund_error(c)}" for c in failed[:3])
             lines.append(f"会社指標の取得に失敗した銘柄があります({reasons}{' ほか' if len(failed) > 3 else ''})。"
@@ -1243,6 +1249,8 @@ class TableView(ttk.Frame):
             numbers += [state] + [""] * len(QUOTE_METRICS)
         else:
             numbers += [format_value(c, self.app.value(code, c)) for c in ("market_cap", *QUOTE_METRICS)]
+            if market_of(code) is not JP and numbers[1] != MISSING:
+                numbers[1] = "$" + numbers[1]  # 米国株の時価総額は億ドル
         tech = [format_value(c, self.app.value(code, c)) for c in TECH_COLUMNS]
         holding = [format_value(c, self.app.value(code, c)) for c in HOLDING_COLUMNS]
         return (self.app.stock_name(code), display_code(code), self.app.stock_market(code), *numbers, *tech, *holding)
@@ -1593,7 +1601,8 @@ class FinancialsView(ttk.Frame):
         failed = [f"{c}({f.error})" for c in app.codes if (f := app.financials.get(c)) and f.error]
         if failed:
             notes.append("業績を取得できなかった銘柄: " + "、".join(failed[:4]))
-        foreign = [f"{c}({f.currency})" for c in app.codes if (f := app.financials.get(c)) and f.currency != "JPY"]
+        foreign = [f"{c}({f.currency})" for c in app.codes
+                   if (f := app.financials.get(c)) and f.years and f.currency != "JPY"]
         if foreign:
             notes.append("円以外の通貨で決算している銘柄(金額はその通貨): " + "、".join(foreign))
         fetched = [f.fetched_at for c in app.codes if (f := app.financials.get(c)) and f.fetched_at]
@@ -1997,7 +2006,7 @@ class ExcelWriter:
                     cell.font = Font(bold=True)
             row += 1
         sheet.cell(row=row + 1, column=1, value=(
-            f"出力: {self.now:%Y-%m-%d %H:%M}。株価は日足の終値。バリュエーション・財務は"
+            f"出力: {self.now:%Y-%m-%d %H:%M}。株価は日足の終値。時価総額は億円(米国株は億ドル)。バリュエーション・財務は"
             f"{FUNDAMENTALS_SOURCES[app.source]}(平均EPS PER・自己資本比率は常にその場計算、予想 PER は常に Yahoo の値。"
             "銀行・保険・証券・REIT の EV 系は出さない)。騰落率から右は保存済みの日足から計算。"
             "バリュエーションの集計はマイナスの値を除いて計算し、赤い文字は列で一番高い値。テクニカルの集計はマイナスも含む"

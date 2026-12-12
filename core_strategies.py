@@ -11,6 +11,8 @@
     フィルター層(AND+NOT)  環境の条件。すべて成り立つこと。「除外」の行は、成り立ったら見送る
     合成式: (シグナルのどれか) AND (フィルターのすべて) AND NOT (除外のどれか)
     スクリーニングでは、シグナルは「直近 N 本以内に成り立った」で拾い(新鮮さ)、フィルターは最新の足で調べる。
+    財務条件(AND)は、PER・自己資本比率などの会社指標の条件。スクリーニングだけで使う
+    (保存した決算と最新の終値で調べる。バックテストでは使わない)。
     バックテストでは、シグナルとフィルターを同じ足で調べる。
 
 ストラテジー(StrategyDef)は「名前・説明・買い条件(条件セット)・出口ルール(ExitRule)」の定義。
@@ -275,6 +277,73 @@ class ConditionRow:
         return cls(str(data.get("condition", "")), str(data.get("state", "")), params, bool(data.get("exclude", False)))
 
 
+# 財務条件に使える指標(core_fundamentals.METRIC_KEYS のキー -> (表示名, 単位, 既定の向き, 用語のキー))
+# 単位が「倍」の指標は、0 以下(赤字など)なら条件に合わない扱い
+FUNDAMENTAL_METRICS = {
+    "per": ("PER", "倍", "max", "per"),
+    "per_avg3": ("平均EPS PER(3年)", "倍", "max", "per_avg3"),
+    "pbr": ("PBR", "倍", "max", "pbr"),
+    "psr": ("PSR", "倍", "max", "psr"),
+    "ev_ebitda": ("EV/EBITDA", "倍", "max", "ev_ebitda"),
+    "roe": ("ROE", "%", "min", "roe"),
+    "equity_ratio": ("自己資本比率", "%", "min", "equity_ratio"),
+    "operating_margin": ("営業利益率", "%", "min", "operating_margin_ttm"),
+    "dividend_yield": ("配当利回り", "%", "min", "dividend_yield"),
+    "revenue_growth": ("売上高成長率(前期比)", "%", "min", "revenue_growth"),
+}
+FUNDAMENTAL_BOUNDS = {"min": "以上", "max": "以下"}
+
+
+@dataclass(frozen=True)
+class FundamentalRow:
+    """財務条件の 1 行(例: PER が 15 倍以下)。作るときに指標・向き・値を確かめる(正しくなければ ValueError)。"""
+    metric: str
+    bound: str
+    value: float
+
+    def __post_init__(self):
+        if self.metric not in FUNDAMENTAL_METRICS:
+            raise ValueError(f"財務条件の指標がありません: {self.metric}")
+        if self.bound not in FUNDAMENTAL_BOUNDS:
+            raise ValueError(f"財務条件の向きが違います: {self.bound}")
+        if isinstance(self.value, bool) or not isinstance(self.value, (int, float)) or not math.isfinite(self.value):
+            raise ValueError(f"財務条件の値は数で指定してください: {self.value!r}")
+        object.__setattr__(self, "value", float(self.value))
+
+    @property
+    def name(self) -> str:
+        return FUNDAMENTAL_METRICS[self.metric][0]
+
+    @property
+    def unit(self) -> str:
+        return FUNDAMENTAL_METRICS[self.metric][1]
+
+    @property
+    def term(self) -> str:
+        return FUNDAMENTAL_METRICS[self.metric][3]
+
+    @property
+    def label(self) -> str:
+        """文として読める表示(例: PER 15 倍以下)。"""
+        unit = " 倍" if self.unit == "倍" else "%"
+        return f"{self.name} {self.value:g}{unit}{FUNDAMENTAL_BOUNDS[self.bound]}"
+
+    def check(self, value: float | None) -> bool:
+        """値が条件を満たすか。値がない・倍の指標で 0 以下なら False。"""
+        if value is None or not math.isfinite(value) or (self.unit == "倍" and value <= 0):
+            return False
+        return value >= self.value if self.bound == "min" else value <= self.value
+
+    def to_json(self) -> dict:
+        return {"metric": self.metric, "bound": self.bound, "value": self.value}
+
+    @classmethod
+    def from_json(cls, data) -> "FundamentalRow":
+        if not isinstance(data, dict):
+            raise ValueError(f"財務条件の形が違います: {data!r}")
+        return cls(str(data.get("metric", "")), str(data.get("bound", "")), data.get("value"))
+
+
 @dataclass(frozen=True)
 class Evaluation:
     """条件セットを 1 銘柄の足で調べた結果(足と同じ行)。"""
@@ -291,6 +360,7 @@ class ConditionSet:
     signals: tuple[ConditionRow, ...] = ()
     filters: tuple[ConditionRow, ...] = ()
     freshness_days: int = DEFAULT_FRESHNESS  # スクリーニングで、直近何本以内のシグナルを拾うか
+    fundamentals: tuple[FundamentalRow, ...] = ()  # 財務条件(スクリーニングだけで使う)
 
     def evaluate(self, bars: pd.DataFrame) -> Evaluation:
         """足の全体を調べる。同じコンディション(パラメータも同じ)は 1 回だけ計算する。"""
@@ -323,15 +393,25 @@ class ConditionSet:
             parts.append("条件: " + "、".join(musts))
         if nots:
             parts.append("除外: " + "、".join(nots))
+        if self.fundamentals:
+            parts.append("財務: " + "、".join(row.label for row in self.fundamentals))
         return " / ".join(parts)
 
+    @property
+    def empty(self) -> bool:
+        """条件が 1 つもないか。"""
+        return not (self.signals or self.filters or self.fundamentals)
+
     def to_json(self) -> dict:
-        return {
+        data = {
             "name": self.name,
             "signals": [row.to_json() for row in self.signals],
             "filters": [row.to_json(with_exclude=True) for row in self.filters],
             "freshness_days": self.freshness_days,
         }
+        if self.fundamentals:  # 財務条件がなければ書かない(前の版と同じ形のまま)
+            data["fundamentals"] = [row.to_json() for row in self.fundamentals]
+        return data
 
     @classmethod
     def from_json(cls, data) -> "ConditionSet":
@@ -345,6 +425,7 @@ class ConditionSet:
             tuple(ConditionRow.from_json(row) for row in data.get("signals") or []),
             tuple(ConditionRow.from_json(row) for row in data.get("filters") or []),
             freshness,
+            tuple(FundamentalRow.from_json(row) for row in data.get("fundamentals") or []),  # 前の版のファイルにはない
         )
 
 

@@ -4,10 +4,11 @@
 
 順番(株価と会社指標は同時に取らない。どちらも Yahoo を使うので、アクセス制限を踏みにくくするため):
     1. 優先の銘柄の株価      ウォッチリストの全グループの銘柄 + 保有資産の日本株(重複なし。更新の対象にある銘柄だけ)
-    2. 優先の銘柄の会社指標  そのうち東証の株式で、未取得・取得から refresh_days 日より古い・失敗した銘柄
+    2. 優先の銘柄の会社指標  そのうち東証・米国の株式で、未取得・取得から refresh_days 日より古い・失敗した銘柄
     3. 残りの株価            プライム → 残りの東証 → 米国・金利・FX・コモディティ・暗号通貨(渡された順)
-    4. 残りの会社指標        東証の株式(ETF・REIT などを除く)のうち、未取得・古い・失敗した銘柄を、
-                             取得日時の古い順に update_limit 銘柄まで(続きは次の更新で)
+    4. 残りの会社指標        東証の株式(ETF・REIT などを除く)と米国の株式(指数を除く)のうち、未取得・古い・
+                             失敗した銘柄を、取得日時の古い順に update_limit 銘柄まで(東証・米国あわせて。
+                             日時が同じ未取得の銘柄は東証が先。続きは次の更新で)
     refresh_days・update_limit は settings.json の fundamentals_refresh_days・fundamentals_update_limit。
 株価のロック(gather.lock)は最初から最後まで持つ。会社指標は core_fundamentals の fundamentals.lock も持つ
 (コマンドラインの --all が動いていれば、会社指標は取らずに理由を返す)。
@@ -88,8 +89,8 @@ def split_codes(codes: list[str], priority: list[str], prime: set[str]) -> tuple
 
 def fund_plan(priority: list[str], refresh_days: int, limit: int,
               stocks: list[str] | None = None) -> tuple[list[str], list[str], int]:
-    """会社指標を取る銘柄 (優先, 残り(上限まで), 上限で次に回した数)。対象は東証の株式だけ。"""
-    stocks = core_fundamentals.jp_listed_codes() if stocks is None else stocks
+    """会社指標を取る銘柄 (優先, 残り(上限まで), 上限で次に回した数)。対象は東証と米国の株式。"""
+    stocks = core_fundamentals.listed_stock_codes() if stocks is None else stocks
     stock_set = set(stocks)
     first = core_fundamentals.refresh_order([c for c in priority if c in stock_set], refresh_days=refresh_days)
     taken = set(priority)

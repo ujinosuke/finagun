@@ -312,8 +312,9 @@ class DataCard:
                 # FX・コモディティ・暗号通貨。データも一覧もなければ、その行は出さない
                 others = [(m, st) for m in (FX, COMMODITY, CRYPTO)
                           if (st := core_gather.data_status(market=m)).files or st.listed_name]
-                try:  # 会社指標(東証の株式)の保存の状態。各ファイルの先頭だけを読む
-                    funds = core_fundamentals.store_status()
+                try:  # 会社指標(東証・米国の株式)の保存の状態。各ファイルの先頭だけを読む
+                    funds = [core_fundamentals.store_status(),
+                             core_fundamentals.store_status(codes=core_fundamentals.us_listed_codes())]
                 except (OSError, KeyError, ValueError):
                     funds = None
                 # 米国の株価も銘柄一覧もなければ、米国の行は出さない
@@ -327,7 +328,7 @@ class DataCard:
     def _show_status(self, status: core_gather.DataStatus, us: core_gather.DataStatus | None = None,
                      rates: list[core_gather.DataStatus] | None = None,
                      others: list[tuple[Market, core_gather.DataStatus]] | None = None,
-                     funds: core_fundamentals.StoreStatus | None = None) -> None:
+                     funds: list[core_fundamentals.StoreStatus] | None = None) -> None:
         self.status = status
         if status.files == 0:
             self.latest_var.set("株価データがありません")
@@ -363,12 +364,15 @@ class DataCard:
                              + (f"(データのない{unit} {other.listed_missing:,})" if other.listed_missing else ""))
                 if not other.up_to_date:
                     self.latest_label.configure(foreground=WARNING)
-            if funds is not None:  # 会社指標(決算など)。足りない分は、データ更新のたびに少しずつ取る
-                text = f"会社指標  {funds.listed:,} 銘柄中 {funds.saved:,} 銘柄保存済み"
-                if funds.oldest:
-                    text += f"、最古の取得 {funds.oldest[:10]}"
-                if funds.failed:
-                    text += f"、失敗 {funds.failed:,} 銘柄"
+            # 会社指標(決算など。東証・米国)。足りない分は、データ更新のたびに少しずつ取る
+            for name, fund in zip(("", "米国 "), funds or []):
+                if not fund.listed:
+                    continue
+                text = f"会社指標  {name}{fund.listed:,} 銘柄中 {fund.saved:,} 銘柄保存済み"
+                if fund.oldest:
+                    text += f"、最古の取得 {fund.oldest[:10]}"
+                if fund.failed:
+                    text += f"、失敗 {fund.failed:,} 銘柄"
                 notes.append(text)
             self.count_var.set("\n".join(notes))
         self.home.listed_card.show(status.listed_name)

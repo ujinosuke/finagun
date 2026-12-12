@@ -9,7 +9,8 @@
         normalized   計算に使う項目だけ名前をそろえたもの(NORMALIZED_ITEMS。取れなければ null)
     quarterly は置き場だけ(今は取得しない)。snapshot は info から取った直近値(発行済株式数・1 株配当・Yahoo の指標)。
     取得できなかった銘柄も error に理由を入れて保存する(前に取れていた決算・直近値は残す)。全体は止めない。
-    今は東証だけ。米国株・金利・FX・コモディティ・暗号通貨のキーは「未対応」として取りに行かない。
+    東証と米国の株式(U_AAPL.yaml など。通貨は USD)が対象。指数・金利・FX・コモディティ・暗号通貨のキーは
+    「対象外」として取りに行かない(supported)。米国株の行の名前も東証と同じ(Total Revenue はなく Operating Revenue)。
 
 正規化の行(先にあるものを使う。yfinance の実データで確かめて決めた)
     revenue                売上高      Total Revenue → Operating Revenue(東証の銘柄は Total Revenue がないことが多い)
@@ -25,6 +26,7 @@
     depreciation           減価償却費  Depreciation And Amortization → Depreciation Amortization Depletion
                                        → Depreciation(cashflow)→ Reconciled Depreciation(income_stmt)
     shares                 株式数      Ordinary Shares Number(自己株式を除く)→ Share Issued − Treasury Shares Number
+                                       (0 以下は取れなかったとみなす。BRK-B は 0 になっている)
 
 指標(metrics)
     source="local"(その場計算)は、保存した材料と、呼び出し側が渡す株価(日足 CSV の最新の終値など)から計算する。
@@ -38,19 +40,22 @@
              貸借対照表があって有利子負債・現金の行がないときは 0 とみなす
         EV/売上 = EV ÷ 売上高、EV/EBITDA = EV ÷ (営業利益 + 減価償却費)(EBITDA が 0 以下なら None)
         ROE = 純利益 ÷ 自己資本(期末)、自己資本比率 = 自己資本 ÷ 総資産、営業利益率 = 営業利益 ÷ 売上高
+        売上高成長率 = 直近の期の売上高 ÷ 1 つ前の期の売上高 − 1(前の期が 0 以下なら None。Yahoo にはない)
         配当利回り = snapshot の 1 株配当 ÷ 株価
     source="yahoo"(ネットの値)は、取得したときの Yahoo の値(snapshot.yahoo_metrics)を返し、as_of に取得日時を入れる。
     Yahoo にない指標(平均 EPS PER・自己資本比率)は、yahoo でもその場計算の値を返す。
     予想 PER は材料(会社予想の利益)を持たないので、local でも Yahoo の値を返す。
 EV 系が合わない業種
     銀行・保険・証券(借入や預り金が商売の道具で、EV の「有利子負債 − 現金」が企業価値の意味を持たない)と REIT は、
-    EV/売上・EV/EBITDA を出さない(ev_applicable。業種は東証の銘柄一覧の 33 業種区分・市場・商品区分で判定する)。
+    EV/売上・EV/EBITDA を出さない(ev_applicable)。東証は銘柄一覧の 33 業種区分・市場・商品区分、米国株は
+    銘柄一覧の 17 業種区分の列にある GICS のサブ業種(銀行・保険・証券・REIT・Consumer Finance)で判定する。
     比率(ROE・自己資本比率・営業利益率・配当利回り)は % で返す。
     source を省くと settings.json の fundamentals_source(既定は "local")に従う。
 
 使い方(コマンド):
     python core_fundamentals.py 7203 7716   # 指定した銘柄を取得して保存する
-    python core_fundamentals.py --all       # 東証の全銘柄。取得日時の古い順(未取得が先)。REFRESH_DAYS 日以内に取った銘柄は飛ばす
+    python core_fundamentals.py U_AAPL      # 米国株は U_ + ティッカー(BRK-B は U_BRK-B)
+    python core_fundamentals.py --all       # 東証と米国の全株式。取得日時の古い順(未取得が先)。REFRESH_DAYS 日以内に取った銘柄は飛ばす
     python core_fundamentals.py --status    # 保存済みの件数・鮮度・失敗の件数
     python core_fundamentals.py --test      # 計算の確認(通信しない)
 
@@ -77,7 +82,7 @@ import pandas as pd
 import yaml
 import yfinance as yf
 
-from core_markets import JP, market_of
+from core_markets import JP, US, is_index, market_of, yahoo_ticker
 from core_settings import APP_DIR, acquire_lock, current_settings, data_root, release_lock
 
 FUNDAMENTALS_DIR = data_root() / "fundamentals_database"
@@ -90,7 +95,7 @@ FETCH_INTERVAL = 1.0  # まとめて取るとき、1 銘柄ごとにあける秒
 FUNDAMENTALS_LOCK = APP_DIR / "fundamentals.lock"
 AVERAGE_EPS_YEARS = 3
 
-NOT_SUPPORTED = "東証以外(米国株・金利・FX・コモディティ・暗号通貨)の会社指標は未対応です"
+NOT_SUPPORTED = "会社指標は東証と米国の株式だけです(指数・金利・FX・コモディティ・暗号通貨は対象外)"
 
 # 取得できなかった銘柄について yfinance が出すエラー表示を抑える(結果はこのプログラムで表示する)
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -120,7 +125,7 @@ YAHOO_FRACTIONS = ("operating_margin", "roe")  # 比で来るので % にする�
 
 # 計算する指標(この順で Metrics.values に入る)
 METRIC_KEYS = ("per", "per_avg3", "forward_per", "pbr", "psr", "ev_sales", "ev_ebitda",
-               "roe", "equity_ratio", "operating_margin", "dividend_yield", "market_cap", "ev")
+               "roe", "equity_ratio", "operating_margin", "dividend_yield", "revenue_growth", "market_cap", "ev")
 SOURCES = ("local", "yahoo")
 
 
@@ -215,6 +220,8 @@ def normalize(raw: dict) -> dict:
     shares = _first(balance, ("Ordinary Shares Number",))
     if shares is None and (issued := _number(balance.get("Share Issued"))) is not None:
         shares = issued - (_number(balance.get("Treasury Shares Number")) or 0)
+    if shares is not None and shares <= 0:
+        shares = None  # 取れていない(0 になっている銘柄がある)
 
     values = {
         "revenue": _first(income, ("Total Revenue", "Operating Revenue")),
@@ -277,7 +284,7 @@ def fetch_fundamentals(code: str, previous: "Fundamentals | None" = None) -> Fun
     Yahoo のアクセス制限に当たったときだけは RateLimited を出す(保存せず、時間をおいて取り直すため)。
     """
     now = datetime.now().isoformat(timespec="seconds")
-    if market_of(code) is not JP:
+    if not supported(code):
         return Fundamentals(code, market_of(code).currency, fetched_at=now, error=NOT_SUPPORTED)
 
     def failed(reason: str) -> Fundamentals:
@@ -286,7 +293,7 @@ def fetch_fundamentals(code: str, previous: "Fundamentals | None" = None) -> Fun
         return Fundamentals(code, previous.currency, SOURCE, now, reason, previous.annual, previous.quarterly,
                             previous.snapshot)
 
-    ticker = yf.Ticker(f"{code}.T")
+    ticker = yf.Ticker(f"{code}.T" if market_of(code) is JP else yahoo_ticker(code))
     statements = {}
     errors = []
     for name, attribute in STATEMENTS.items():
@@ -324,7 +331,9 @@ def fetch_fundamentals(code: str, previous: "Fundamentals | None" = None) -> Fun
         "dividend_per_share": _plain(dividend),   # 年間の 1 株配当(会社予想。なければ過去 12 か月の実績)
         "yahoo_metrics": yahoo,
     }
-    currency = info.get("financialCurrency") if isinstance(info.get("financialCurrency"), str) else "JPY"
+    currency = info.get("financialCurrency")
+    if not isinstance(currency, str) or not currency:
+        currency = market_of(code).currency
     error = "; ".join(errors)
     if not error and all(v is None for v in yahoo.values()):
         error = "Yahoo の直近値(info)が取れません"
@@ -460,9 +469,20 @@ def _percent(value: float | None) -> float | None:
     return None if value is None else value * 100
 
 
+SHARES_MISMATCH = 5  # 期の株式数が今の発行済株式数の 1/5 未満・5 倍超なら、数え方が違うとみなす
+
+
 def _period_shares(f: Fundamentals, period: AnnualPeriod) -> float | None:
-    """その期の株式数。期の値がなければ snapshot の発行済株式数。"""
-    return period.item("shares") or _number(f.snapshot.get("shares_outstanding"))
+    """その期の株式数。期の値がなければ snapshot の発行済株式数。
+
+    期の株式数が今の発行済株式数と桁違いなら、今の発行済株式数を使う(BRK-B は決算書の株式数が A 株換算で、
+    B 株の株価と単位が合わない)。株式分割は yfinance が過去の期も調整しているので、この判定には掛からない。
+    """
+    shares = period.item("shares")
+    current = _number(f.snapshot.get("shares_outstanding"))
+    if shares is None or (current and not current / SHARES_MISMATCH <= shares <= current * SHARES_MISMATCH):
+        return current
+    return shares
 
 
 def eps_of(f: Fundamentals, period: AnnualPeriod) -> float | None:
@@ -484,6 +504,8 @@ def local_metrics(f: Fundamentals, price: float | None) -> dict:
     values["roe"] = _percent(_ratio(net_income, equity))
     values["equity_ratio"] = _percent(_ratio(equity, total_assets))
     values["operating_margin"] = _percent(_ratio(operating_income, revenue))
+    if len(f.annual) >= 2 and (growth := _ratio(revenue, f.annual[-2].item("revenue"))) is not None:
+        values["revenue_growth"] = (growth - 1) * 100
 
     price = _number(price)
     if price is None or price <= 0:
@@ -537,7 +559,7 @@ def metrics(f: Fundamentals | None, price: float | None = None, source: str | No
     period_end = f.latest.end if f.latest else ""
     if source == "yahoo":
         values = yahoo_values(f)
-        for key in ("per_avg3", "equity_ratio"):  # Yahoo にない指標は、その場計算の値を使う
+        for key in ("per_avg3", "equity_ratio", "revenue_growth"):  # Yahoo にない指標は、その場計算の値を使う
             values[key] = local[key]
         return Metrics(values, source, f.snapshot.get("fetched_at", "") or f.fetched_at, period_end, f.error)
     return Metrics(local, source, price_date, period_end, f.error)
@@ -546,13 +568,83 @@ def metrics(f: Fundamentals | None, price: float | None = None, source: str | No
 # EV 系(EV/売上・EV/EBITDA)を出さない業種(東証の 33 業種区分)と、市場・商品区分の頭(REIT)
 EV_EXCLUDED_SECTORS = ("銀行業", "保険業", "証券、商品先物取引業")
 EV_EXCLUDED_MARKET_PREFIXES = ("REIT",)
+# 米国株は、銘柄一覧の 17 業種区分の列にある GICS のサブ業種で判定する(小文字にして、この語を含むか)。
+# 銀行(Diversified・Regional・Asset Management & Custody Banks)・保険(損保・生保・再保険など)・
+# 証券(Investment Banking & Brokerage)・REIT・Consumer Finance(COF・AXP・SYF など。預金で貸すカード会社で、
+# 中身は銀行に近い)。保険の仲介(Insurance Brokers)は手数料の商売なので出す
+EV_EXCLUDED_US_WORDS = ("banks", "insurance", "investment banking & brokerage", "reits", "consumer finance")
+EV_INCLUDED_US_INDUSTRIES = ("Insurance Brokers",)
 
 
-def ev_applicable(sector33: str | None, market: str | None = None) -> bool:
-    """EV 系の指標が意味を持つ業種か(銀行・保険・証券・REIT は False)。業種が分からなければ True。"""
+def ev_applicable(sector33: str | None, market: str | None = None, industry: str | None = None) -> bool:
+    """EV 系の指標が意味を持つ業種か(銀行・保険・証券・REIT は False)。業種が分からなければ True。
+
+    東証は 33 業種区分(sector33)と市場・商品区分(market)、米国株は GICS のサブ業種(industry。一覧の 17 業種区分)。
+    """
     if isinstance(sector33, str) and sector33 in EV_EXCLUDED_SECTORS:
         return False
-    return not (isinstance(market, str) and market.startswith(EV_EXCLUDED_MARKET_PREFIXES))
+    if isinstance(market, str) and market.startswith(EV_EXCLUDED_MARKET_PREFIXES):
+        return False
+    if isinstance(industry, str) and industry not in EV_INCLUDED_US_INDUSTRIES:
+        return not any(word in industry.lower() for word in EV_EXCLUDED_US_WORDS)
+    return True
+
+
+_EV_FLAGS: dict[str, bool] | None = None
+
+
+def ev_applicable_code(code: str) -> bool:
+    """銘柄キーで ev_applicable を判定する(東証・米国の銘柄一覧を 1 回だけ読んで覚えておく)。一覧になければ True。"""
+    global _EV_FLAGS
+    if _EV_FLAGS is None:
+        from core_gather import latest_listed_stocks_csv  # 一覧を使うときだけ読む
+        flags = {}
+        for market in (JP, US):
+            try:
+                listed = pd.read_csv(latest_listed_stocks_csv(market), dtype=str, encoding="utf-8-sig")
+            except (FileNotFoundError, OSError, ValueError):
+                continue
+            listed = listed.astype(object).where(listed.notna(), None)  # 空欄は None にする
+            for code_, sector, segment, industry in zip(listed["コード"], listed["33業種区分"],
+                                                        listed["市場・商品区分"], listed["17業種区分"]):
+                flags[code_] = (ev_applicable(sector, segment) if market is JP
+                                else ev_applicable(None, segment, industry))
+        _EV_FLAGS = flags
+    return _EV_FLAGS.get(code, True)
+
+
+_TARGETS: frozenset[str] | None = None
+
+
+def is_target(code: str) -> bool:
+    """会社指標を取る銘柄(listed_stock_codes に入る株式)か。ETF・REIT・指数などは False。一覧は 1 回だけ読む。"""
+    global _TARGETS
+    if _TARGETS is None:
+        _TARGETS = frozenset(listed_stock_codes())
+    return code in _TARGETS
+
+
+def screening_values(code: str, price: float | None, directory: Path | None = None) -> dict | None:
+    """スクリーニングに使う指標(その場計算。METRIC_KEYS -> 値)。保存がない・決算がなければ None。
+
+    計算方法の設定(fundamentals_source)は使わない(いつの株価・決算で割った値かを、そろえて比べるため)。
+    銀行・保険・証券・REIT などの EV 系は None にする。
+    """
+    if not supported(code):
+        return None
+    f = load_fundamentals(code, directory)
+    if f is None or not f.annual:
+        return None
+    values = local_metrics(f, price)
+    if not ev_applicable_code(code):
+        values["ev_sales"] = values["ev_ebitda"] = None
+    return values
+
+
+def supported(code: str) -> bool:
+    """会社指標を取る銘柄か(東証の銘柄と、指数を除く米国の銘柄)。"""
+    market = market_of(code)
+    return market is JP or (market is US and not is_index(code))
 
 
 # ---- まとめて取得・状況 ----
@@ -567,6 +659,20 @@ def jp_listed_codes() -> list[str]:
     market = listed["市場・商品区分"].fillna("")
     stocks = listed[market.str.contains("株式") & ~market.isin(EXCLUDED_MARKETS)]
     return stocks["コード"].dropna().tolist()
+
+
+def us_listed_codes() -> list[str]:
+    """米国の銘柄一覧(U2612.csv など)のうち、株式(指数を除く)のキー。一覧がなければ空。"""
+    from core_gather import latest_listed_stocks_csv, listed_codes  # 一覧を使うときだけ読む
+    try:
+        return [code for code in listed_codes(latest_listed_stocks_csv(US)) if not is_index(code)]
+    except FileNotFoundError:
+        return []
+
+
+def listed_stock_codes() -> list[str]:
+    """会社指標を取る全銘柄(東証の株式のあとに米国の株式)。"""
+    return jp_listed_codes() + us_listed_codes()
 
 
 def refresh_order(codes: list[str], directory: Path | None = None, refresh_days: int = REFRESH_DAYS,
@@ -650,7 +756,7 @@ def fetch_and_save(codes: list[str], workers: int = WORKERS, directory: Path | N
                     saved += 1
                 pool.shutdown(wait=True, cancel_futures=True)
                 return FetchResult(saved, failures, "中止しました", cancelled=True)
-            if f.error and market_of(f.code) is not JP:
+            if f.error and not supported(f.code):
                 failures.append(f)  # 未対応の市場は保存しない
             else:
                 save_fundamentals(f, directory)
@@ -676,15 +782,15 @@ def fetch_and_save(codes: list[str], workers: int = WORKERS, directory: Path | N
 @dataclass(frozen=True)
 class StoreStatus:
     """東証の株式のうち、会社指標を保存している銘柄の状態(ホームのデータの状態に出す)。"""
-    listed: int          # 東証の銘柄一覧の株式の数
+    listed: int          # 銘柄一覧の株式の数(東証または米国)
     saved: int           # そのうち保存してある銘柄数
     oldest: str          # 一番古い取得日時(保存がなければ "")
     failed: int          # 失敗(error あり)の銘柄数
 
 
-def store_status(directory: Path | None = None) -> StoreStatus:
-    """会社指標のストアの状態を、各ファイルの先頭だけを読んで集計する。"""
-    listed = jp_listed_codes()
+def store_status(directory: Path | None = None, codes: list[str] | None = None) -> StoreStatus:
+    """会社指標のストアの状態を、各ファイルの先頭だけを読んで集計する(codes を省くと東証の株式)。"""
+    listed = jp_listed_codes() if codes is None else codes
     headers = [h for code in listed if (h := read_header(code, directory))]
     return StoreStatus(len(listed), len(headers), min((h.fetched_at for h in headers), default=""),
                        sum(h.failed for h in headers))
@@ -723,9 +829,9 @@ def status(directory: Path | None = None, now: datetime | None = None) -> str:
     no_data = [f for f in items if not f.annual]
     lines.append(f"失敗(error あり): {len(failed)} 銘柄(うち決算が 1 期もない: {len(no_data)} 銘柄)")
     try:
-        listed = jp_listed_codes()
         saved = {f.code for f in items}
-        lines.append(f"東証の銘柄一覧のうち未取得: {sum(c not in saved for c in listed)} / {len(listed)} 銘柄")
+        for name, listed in (("東証", jp_listed_codes()), ("米国", us_listed_codes())):
+            lines.append(f"{name}の銘柄一覧のうち未取得: {sum(c not in saved for c in listed)} / {len(listed)} 銘柄")
     except (OSError, ValueError, KeyError) as e:
         lines.append(f"東証の銘柄一覧が読めません: {e}")
     return "\n".join(lines)
@@ -768,10 +874,23 @@ def _self_test() -> None:
     assert abs(v["roe"] - 12) < 1e-9 and abs(v["equity_ratio"] - 25) < 1e-9
     assert abs(v["operating_margin"] - 10) < 1e-9 and abs(v["dividend_yield"] - 2.5) < 1e-9
     assert v["forward_per"] is None  # Yahoo の予想 PER がない
+    growth = annual[-1].item("revenue") / annual[-2].item("revenue") - 1  # 売上高成長率は直近期の前期比
+    assert abs(v["revenue_growth"] - growth * 100) < 1e-9
+    assert metrics(Fundamentals("1", annual=annual[-1:]), 100.0, "local").values["revenue_growth"] is None
+    assert metrics(f, 120.0, "yahoo").values["revenue_growth"] == v["revenue_growth"]  # Yahoo にないので local の値
     assert metrics(Fundamentals("1", annual=annual, snapshot={"yahoo_metrics": {"forward_per": 8.0}}),
                    100.0, "local").values["forward_per"] == 8.0  # 予想 PER は local でも Yahoo の値
     assert not ev_applicable("銀行業") and not ev_applicable("-", "REIT・ベンチャーファンド・カントリーファンド・インフラファンド")
     assert ev_applicable("輸送用機器", "プライム（内国株式）") and ev_applicable(None)
+    assert not ev_applicable("Financials", "S&P 500", "Diversified Banks")
+    assert not ev_applicable("Financials", "S&P 500", "Reinsurance") and not ev_applicable("Real Estate", "S&P 500", "Retail REITs")
+    assert ev_applicable("Financials", "S&P 500", "Insurance Brokers") and ev_applicable("Information Technology", "S&P 500", "Semiconductors")
+    assert not ev_applicable("Financials", "S&P 500", "Consumer Finance")
+    odd = Fundamentals("U_BRK-B", annual=[AnnualPeriod("2025-12-31", {}, {"net_income": 1000.0, "shares": 1.0})],
+                       snapshot={"shares_outstanding": 1000})
+    assert metrics(odd, 10.0, "local").values["per"] == 10  # 期の株式数が桁違いなら、今の発行済株式数で割る
+    assert supported("7203") and supported("U_AAPL") and not supported("U_GSPC") and not supported("F_USDJPY")
+    assert normalize({"balance": {"Ordinary Shares Number": 0}})["shares"] is None
     # 赤字の直近期は PER を出さない。平均 EPS が 0 以下なら平均 EPS PER も出さない
     loss = Fundamentals("1", annual=[AnnualPeriod(p.end, p.raw, {**p.normalized, "net_income": -1, "shares": 10})
                                      for p in annual])
@@ -808,7 +927,8 @@ def _self_test() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="会社指標の材料(決算・株式数・配当)を yfinance から取得して保存する")
     parser.add_argument("codes", nargs="*", help="銘柄コード(例: 7203 7716)")
-    parser.add_argument("--all", action="store_true", help="東証の全銘柄(取得日時の古い順。中断しても続きから)")
+    parser.add_argument("--all", action="store_true",
+                        help="東証と米国の全株式(取得日時の古い順。中断しても続きから)")
     parser.add_argument("--days", type=int, default=REFRESH_DAYS,
                         help=f"--all で、この日数以内に取得した銘柄は飛ばす(既定 {REFRESH_DAYS})")
     parser.add_argument("--status", action="store_true", help="保存済みの件数・鮮度・失敗の件数を表示する")
@@ -822,7 +942,7 @@ def main(argv: list[str] | None = None) -> int:
         print(status())
         return 0
     if args.all:
-        codes = refresh_order(jp_listed_codes(), refresh_days=args.days)
+        codes = refresh_order(listed_stock_codes(), refresh_days=args.days)
         print(f"取得する銘柄: {len(codes)} 件(同時に {WORKERS} 銘柄)", flush=True)
     elif args.codes:
         codes = list(dict.fromkeys(args.codes))
