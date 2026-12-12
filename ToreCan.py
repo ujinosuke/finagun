@@ -36,6 +36,10 @@
                     「初期化」のタブで、プログラムごと・すべての保存ファイルを初期化できる
                     (消すのではなく backup フォルダに移す。株価データと銘柄一覧は消さない)
 
+銘柄マスタ(listed_stocks の東証・米国・FX・暗号通貨の一覧)がないときは、起動したときに自動で作る(core_masters.py。
+別のスレッドで作り、カードの上の帯に進み具合を出す。失敗しても起動は止めず、手での作り方を出して、次の起動で
+もう一度試す)。そろっていれば何もしない(古くても作り直さない)。
+
 ホームは 1 つしか起動できない(torecan.lock)。
 
 使い方:
@@ -63,9 +67,10 @@ import core_fundamentals
 import core_gather
 import core_listup_stocks
 import core_listup_us
+import core_masters
 import core_update
 import core_user_symbols
-from core_markets import COMMODITY, CRYPTO, FX, RATE_MARKETS, US, Market, display_code
+from core_markets import COMMODITY, CRYPTO, FX, JP, RATE_MARKETS, US, Market, display_code
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
@@ -248,6 +253,8 @@ class IconRail(tk.Frame):
         message = f"{program.label}を起動しました。"
         if program.key == "screening" and self.home.data_card.gathering:
             message += "データ更新の途中なので、一部の銘柄は前の日までのデータで判定されます。"
+        if self.home.master_banner.building:
+            message += "銘柄マスタを作っている途中なので、終わったら起動し直してください(検索に出てこない銘柄があります)。"
         self.home.set_message(message)
         self.tick()
 
@@ -885,6 +892,100 @@ class UserSymbolsDialog(tk.Toplevel):
         self.home.data_card.check_status()
 
 
+# ---- 銘柄マスタの自動生成 ----
+
+class MasterBanner:
+    """足りない銘柄マスタを作っている間の進み具合と、作れなかったときの案内の帯(カードの上)。
+
+    マスタがそろっていれば、帯は出さない。
+    """
+
+    def __init__(self, parent, home: "HomeApp"):
+        self.home = home
+        self.queue: queue.Queue = queue.Queue()
+        self.building = False
+        self.card = ttk.Frame(parent, style="Card.TFrame", padding=PAD2)  # start で出す
+        self.text_var = tk.StringVar()
+        self.label = ttk.Label(self.card, textvariable=self.text_var, style="Card.TLabel", wraplength=640,
+                               justify="left")
+        self.label.pack(side="left", fill="x", expand=True)
+        self.progress = ttk.Progressbar(self.card, mode="indeterminate", length=160)
+        self.close_button = ttk.Button(self.card, text="閉じる", command=self.hide)
+
+    def start(self, missing: list[core_masters.Master]) -> None:
+        """足りないマスタを、別のスレッドで作り始める。終わるまでデータ更新は始められない(一覧が要るため)。"""
+        self.building = True
+        self.text_var.set(f"足りない銘柄マスタを作っています…({'・'.join(m.label for m in missing)})")
+        self.progress.pack(side="right", padx=(PAD2, 0), before=self.label)
+        self.progress.start()
+        self.card.pack(side="top", fill="x", pady=(PAD2, 0))
+        self._enable_updates(False)
+
+        def work():
+            try:
+                outcomes = core_masters.build_masters(
+                    missing, on_start=lambda master, n, total: self.queue.put(("start", master, n, total)))
+                self.queue.put(("done", outcomes))
+            except Exception as e:  # noqa: BLE001  ここで止まっても、画面は使えるようにする
+                logger.exception("銘柄マスタの自動生成で予期しないエラー")
+                self.queue.put(("error", f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def hide(self) -> None:
+        self.card.pack_forget()
+        self.card.master.configure(height=1)  # 中身がなくなっても、枠は前の高さのまま残るので縮める
+
+    def _enable_updates(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        self.home.data_card.update_button.configure(state=state)
+        self.home.listed_card.fund_button.configure(state=state)
+
+    def poll(self) -> None:
+        """別のスレッドから届いた進み具合・結果を反映する。"""
+        while True:
+            try:
+                message = self.queue.get_nowait()
+            except queue.Empty:
+                return
+            if message[0] == "start":
+                _, master, number, total = message
+                self.text_var.set(f"{master.label}の銘柄マスタを作っています…({number} / {total})\n"
+                                  "初めて使うときだけの準備です。数十秒かかることがあります。")
+            elif message[0] == "done":
+                self._finish(message[1])
+            else:
+                self._finish([], message[1])
+
+    def _finish(self, outcomes: list[core_masters.Outcome], error: str = "") -> None:
+        self.building = False
+        self.progress.stop()
+        self.progress.pack_forget()
+        self._enable_updates(True)
+        failed = [o for o in outcomes if o.error]
+        built = [o for o in outcomes if not o.error]
+        if built:
+            core_fundamentals.forget_listed()
+            self.home.set_message(
+                "銘柄マスタを作りました: " + "、".join(f"{o.master.label} {o.count:,} 件" for o in built)
+                + "。株価は「データを更新」で取得します。開いているプログラムは、起動し直すと反映されます。")
+        if failed or error:
+            lines = ["作れなかった銘柄マスタがあります。"
+                     + ("東証の一覧がないと、ほかのプログラムは起動できません。先に用意してください。"
+                        if any(o.master.market is JP for o in failed)
+                        else "このまま使えますが、その市場の銘柄は検索に出てきません。")]
+            lines += [f"・{o.master.label}: {o.error}\n    手で作るには: {o.master.manual}" for o in failed]
+            if error:
+                lines.append(f"・{error}")
+            lines.append("次に ToreCan を起動したときに、もう一度試します。")
+            self.text_var.set("\n".join(lines))
+            self.label.configure(style="CardWarning.TLabel")
+            self.close_button.pack(side="right", anchor="n", padx=(PAD2, 0), before=self.label)
+        else:
+            self.hide()
+        self.home.data_card.check_status()
+
+
 # ---- 資産とヒートマップ ----
 
 class AssetCard:
@@ -1482,6 +1583,8 @@ class HomeApp(tk.Frame):
         ttk.Label(main, textvariable=self.status_var, style="Muted.TLabel", wraplength=1000, justify="left").pack(
             side="bottom", fill="x", pady=(PAD, 0))
 
+        banner_area = ttk.Frame(main)  # 銘柄マスタの自動生成の帯を出すところ(ふだんは空で、高さもない)
+        banner_area.pack(side="top", fill="x")
         cards = ttk.Frame(main)
         cards.pack(side="top", fill="x", pady=(PAD2, 0))
         self.asset_card = AssetCard(cards, self)
@@ -1489,6 +1592,7 @@ class HomeApp(tk.Frame):
         self.listed_card = ListedCard(cards, self)
         for n, card in enumerate((self.asset_card.card, self.data_card.card, self.listed_card.card)):
             card.grid(row=0, column=n, sticky="nsew", padx=(0 if n == 0 else 12, 0))
+        self.master_banner = MasterBanner(banner_area, self)
         cards.columnconfigure(0, weight=3)
         cards.columnconfigure(1, weight=4)
         cards.columnconfigure(2, weight=2)
@@ -1496,7 +1600,12 @@ class HomeApp(tk.Frame):
         self.heatmap_card = HeatmapCard(main, self)
         self.heatmap_card.card.pack(side="top", fill="both", expand=True, pady=(12, 0))
 
-        self.data_card.check_status()
+        missing = core_masters.missing_masters()
+        if missing:  # 株価データの状態は、一覧を作り終えてから調べる(同じ data_j.xlsx を 2 か所で変換しないため)
+            self.data_card.latest_var.set("銘柄マスタを作り終えたら、株価データを調べます…")
+            self.master_banner.start(missing)
+        else:
+            self.data_card.check_status()
         self.asset_card.refresh()
         self.after(TICK, self._tick)
 
@@ -1511,6 +1620,7 @@ class HomeApp(tk.Frame):
 
     def _tick(self):
         self.rail.tick()
+        self.master_banner.poll()
         self.data_card.poll()
         self.asset_card.tick()
         self.after(TICK, self._tick)
