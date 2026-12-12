@@ -57,7 +57,9 @@ import core_log
 import core_fundamentals
 import core_gather
 import core_listup_stocks
+import core_listup_us
 import core_update
+import core_user_symbols
 from core_markets import COMMODITY, CRYPTO, FX, RATE_MARKETS, US, Market, display_code
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
@@ -555,8 +557,11 @@ class ListedCard:
                   justify="left").pack(side="top", anchor="w", pady=(2, 0))
         ttk.Label(body, text="JPX が毎月、前月末時点の\n一覧を公開します。", style="CardMuted.TLabel",
                   justify="left").pack(side="top", anchor="w", pady=(2, 0))
-        ttk.Button(body, text="更新の手順", command=lambda: ListedGuideDialog(home)).pack(
-            side="top", anchor="w", pady=(PAD2, 0))
+        buttons = ttk.Frame(body, style="CardInner.TFrame")
+        buttons.pack(side="top", anchor="w", pady=(PAD2, 0))
+        ttk.Button(buttons, text="更新の手順", command=lambda: ListedGuideDialog(home)).pack(side="left")
+        # 米国の追加銘柄(listed_stocks/user_symbols.csv)の編集と、米国の銘柄一覧への反映
+        ttk.Button(buttons, text="追加銘柄", command=lambda: UserSymbolsDialog(home)).pack(side="left", padx=(PAD, 0))
 
     def set_convert_results(self, results: list[core_listup_stocks.ConvertResult]) -> None:
         """data_j.xlsx から CSV を作った・作れなかったことを、カードに出す(次の show で表示)。
@@ -639,6 +644,101 @@ class ListedGuideDialog(tk.Toplevel):
         results = core_listup_stocks.update_listed(names)  # ボタンのときは全ファイルを確かめる
         self.result_var.set("\n".join(r.message() for r in results))
         self.home.listed_card.set_convert_results(results)
+        self.home.data_card.check_status()
+
+
+class UserSymbolsDialog(tk.Toplevel):
+    """米国の追加銘柄(構成銘柄に入っていない ETF・ADR・新しく上場した会社など)のファイルの編集と反映。"""
+
+    def __init__(self, home: "HomeApp"):
+        super().__init__(home)
+        self.home = home
+        self.title("米国の追加銘柄")
+        self.transient(home.winfo_toplevel())
+        self.resizable(False, False)
+        path = core_user_symbols.USER_SYMBOLS_PATH
+        frame = ttk.Frame(self, padding=PAD2)
+        frame.pack(fill="both", expand=True)
+        steps = [
+            "S&P 500・Nasdaq-100 の構成銘柄に入っていない米国の銘柄は、追加銘柄のファイルに書くと使えるようになります。",
+            "",
+            "1. 「ファイルを編集」で開き(Excel かテキストエディタ)、1 行に 1 銘柄を書いて保存します。",
+            "     列: コード(ティッカー。必須)、銘柄名、区分(米国株・米国ETF・ADR。省くと米国株)、セクター、サブ業種",
+            "     米国ETF は会社指標(決算)を取りません。指数(^ で始まる)は足せません。行を消すと一覧からも消えます。",
+            "2. 「一覧に反映」を押します(今の米国の銘柄一覧の追加銘柄の行を入れ替えます。ネットには取りに行きません)。",
+            "3. 続けて「データを更新」を押すと、増えた銘柄の株価を取得します。",
+            "",
+            f"ファイル: {path}",
+        ]
+        ttk.Label(frame, text="\n".join(steps), justify="left").pack(side="top", anchor="w")
+        self.state_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self.state_var, justify="left", wraplength=640).pack(
+            side="top", anchor="w", pady=(PAD, 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="top", fill="x", pady=(PAD2, 0))
+        ttk.Button(buttons, text="ファイルを編集", command=self._edit).pack(side="left")
+        ttk.Button(buttons, text="フォルダを開く", command=self._open_folder).pack(side="left", padx=(PAD, 0))
+        ttk.Button(buttons, text="一覧に反映", style="Accent.TButton", command=self._apply).pack(
+            side="left", padx=(PAD, 0))
+        ttk.Button(buttons, text="閉じる", command=self.destroy).pack(side="right")
+        self.result_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self.result_var, style="Muted.TLabel", wraplength=640,
+                  justify="left").pack(side="top", anchor="w", pady=(PAD, 0))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<FocusIn>", lambda e: self._show_state() if e.widget is self else None)
+        self._show_state()
+
+    def _show_state(self) -> None:
+        """ファイルの銘柄数と、読めない行。"""
+        user = core_user_symbols.load_user_symbols()
+        if not user.exists:
+            self.state_var.set("ファイルはまだありません(「ファイルを編集」で雛形を作ります)。")
+            return
+        lines = [f"ファイルの銘柄: {len(user.symbols)}  "
+                 + " ".join(code.removeprefix("U_") for code in list(user.symbols)[:20])
+                 + (" …" if len(user.symbols) > 20 else "")]
+        if user.error:
+            lines.append(f"ファイルを読めません: {user.error}")
+        lines += [f"飛ばす行: {problem}" for problem in user.problems[:10]]
+        self.state_var.set("\n".join(lines))
+
+    def _edit(self) -> None:
+        """ファイルを関連付けのアプリ(Excel など)で開く。なければ雛形を作ってから。"""
+        path = core_user_symbols.USER_SYMBOLS_PATH
+        try:
+            if core_user_symbols.ensure_file():
+                self.result_var.set("雛形を作りました。")
+            if sys.platform == "win32":
+                os.startfile(path)  # noqa: S606  関連付けのアプリで開く
+            else:
+                webbrowser.open(path.as_uri())
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"ファイルを開けません。\n{e}", parent=self)
+        self._show_state()
+
+    def _open_folder(self) -> None:
+        folder = core_user_symbols.USER_SYMBOLS_PATH.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(folder)  # noqa: S606  エクスプローラーで開く
+        else:
+            webbrowser.open(folder.as_uri())
+
+    def _apply(self) -> None:
+        """ファイルの変更を、米国の銘柄一覧に反映する。"""
+        try:
+            result = core_listup_us.apply_user_symbols()
+        except FileNotFoundError as e:
+            self.result_var.set(f"米国の銘柄一覧がありません。先に python core_listup_us.py を実行してください。\n{e}")
+            return
+        except (OSError, KeyError, ValueError) as e:  # Excel で一覧を開いたまま、など
+            messagebox.showerror(APP_NAME, f"米国の銘柄一覧を書き直せません。\n{e}", parent=self)
+            return
+        logger.info("追加銘柄を反映: 増えた %s、消えた %s", result.added, result.removed)
+        core_fundamentals.forget_listed()
+        self.result_var.set(result.message()
+                            + ("\n増えた銘柄の株価は「データを更新」で取得します。" if result.added else ""))
+        self._show_state()
         self.home.data_card.check_status()
 
 

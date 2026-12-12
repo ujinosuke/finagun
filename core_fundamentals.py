@@ -82,7 +82,7 @@ import pandas as pd
 import yaml
 import yfinance as yf
 
-from core_markets import JP, US, is_etf, is_index, market_of, yahoo_ticker
+from core_markets import JP, US, US_ETF_MARKET, is_index, market_of, yahoo_ticker
 from core_settings import APP_DIR, acquire_lock, current_settings, data_root, release_lock
 
 FUNDAMENTALS_DIR = data_root() / "fundamentals_database"
@@ -648,6 +648,28 @@ def screening_values(code: str, price: float | None, directory: Path | None = No
     return values
 
 
+_ETFS: frozenset[str] | None = None
+
+
+def is_etf(code: str) -> bool:
+    """米国の銘柄一覧で区分が「米国ETF」の銘柄(追加銘柄のファイルで ETF にした銘柄)か。一覧は 1 回だけ読む。"""
+    global _ETFS
+    if _ETFS is None:
+        from core_gather import latest_listed_stocks_csv  # 一覧を使うときだけ読む
+        try:
+            listed = pd.read_csv(latest_listed_stocks_csv(US), dtype=str, encoding="utf-8-sig")
+            _ETFS = frozenset(listed.loc[listed["市場・商品区分"] == US_ETF_MARKET, "コード"].dropna())
+        except (FileNotFoundError, OSError, KeyError, ValueError):
+            _ETFS = frozenset()
+    return code in _ETFS
+
+
+def forget_listed() -> None:
+    """覚えておいた銘柄一覧の判定(ETF・会社指標の対象・EV 系)を忘れる。米国の銘柄一覧を作り直したあとに呼ぶ。"""
+    global _ETFS, _TARGETS, _EV_FLAGS
+    _ETFS = _TARGETS = _EV_FLAGS = None
+
+
 def supported(code: str) -> bool:
     """会社指標を取る銘柄か(東証の銘柄と、指数・ETF を除く米国の銘柄。ADR の TSM は取る)。"""
     market = market_of(code)
@@ -938,7 +960,10 @@ def _self_test() -> None:
     adr = Fundamentals("U_TSM", "TWD", annual=annual)
     assert metrics(adr, 120.0, "local").values["per"] is None and metrics(adr, 120.0, "local").values["roe"] is not None
     assert supported("7203") and supported("U_AAPL") and not supported("U_GSPC") and not supported("F_USDJPY")
+    global _ETFS
+    saved_etfs, _ETFS = _ETFS, frozenset({"U_SOXL"})  # 一覧の区分が「米国ETF」の銘柄
     assert supported("U_TSM") and not supported("U_SOXL") and not supported("U_N225USD")  # ETF・合成の指標は取らない
+    _ETFS = saved_etfs
     assert normalize({"balance": {"Ordinary Shares Number": 0}})["shares"] is None
     # 赤字の直近期は PER を出さない。平均 EPS が 0 以下なら平均 EPS PER も出さない
     loss = Fundamentals("1", annual=[AnnualPeriod(p.end, p.raw, {**p.normalized, "net_income": -1, "shares": 10})

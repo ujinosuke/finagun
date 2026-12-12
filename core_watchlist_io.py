@@ -16,6 +16,8 @@
 コードは 7203・7203.T・AAPL・U_AAPL・^GSPC・USDJPY・USD/JPY・F_USDJPY・BTC/JPY・GC=F の形を受け付ける
 (core_markets.parse_code と、銘柄検索・入力と同じ順で探す。東証 → 米国 → 金利 → FX → コモディティ → 暗号通貨)。
 登録済みの銘柄は重複させない。見つからないコードや読めない行は、行番号と内容を記録して飛ばす(止めない)。
+見つからないコードのうち米国のティッカーの形のもの(unknown_tickers)は、画面で選べば Yahoo で調べて
+米国の追加銘柄(core_user_symbols.py)に登録してから取り込める(fina_watchlist.py)。
 印は足すだけ(CSV で空でも、付いている印は外さない)。上げと下げはどちらか 1 つなので、CSV の向きを優先する。
 
 使い方(他のプログラムから):
@@ -47,6 +49,7 @@ MARK_HEADS = {"ハート": "heart", "heart": "heart", "上げ": "up", "up": "up"
 OFF_WORDS = {"", "0", "false", "no", "off", "-", "×", "x", "なし"}  # 印の列で「付いていない」とみなす値
 # コードの前に付けて探す順(core_gather.resolve_code と同じ。"CL" は米国の Colgate-Palmolive。WTI原油は C_CL)
 PREFIX_ORDER = ("U_", "R_", "F_", "C_", "K_")
+NOT_FOUND = "銘柄が見つかりません"  # 見つからなかった行の理由(米国のティッカーの形なら、追加銘柄として登録できる)
 
 
 def _norm(text: str) -> str:
@@ -228,7 +231,7 @@ def plan_import(items: list[ImportItem], problems: list[ImportProblem], groups: 
     for item in items:
         code = resolve(item.text)
         if code is None:
-            plan.problems.append(ImportProblem(item.line, item.text, "銘柄が見つかりません"))
+            plan.problems.append(ImportProblem(item.line, item.text, NOT_FOUND))
             continue
         group = item.group or default_group
         if group in RESERVED_NAMES:
@@ -254,6 +257,16 @@ def plan_import(items: list[ImportItem], problems: list[ImportProblem], groups: 
     plan.additions = {name: codes for name, codes in plan.additions.items() if codes or name in plan.new_groups}
     plan.problems.sort(key=lambda problem: problem.line)  # 読めなかった行と見つからなかった銘柄を、行の順に
     return plan
+
+
+def unknown_tickers(plan: ImportPlan) -> list[str]:
+    """見つからなかったコードのうち、米国のティッカーの形のもの(銘柄キー U_ANT の形。重複なし、行の順)。
+
+    追加銘柄(core_user_symbols.py)として登録できる候補。Yahoo で調べるまで、本当にあるかは分からない。
+    """
+    from core_user_symbols import ticker_code  # 候補を出すときだけ読む
+    codes = (ticker_code(p.text) for p in plan.problems if p.reason == NOT_FOUND)
+    return list(dict.fromkeys(code for code in codes if code))
 
 
 def apply_import(plan: ImportPlan) -> list[dict]:

@@ -1,8 +1,9 @@
 # Python が自動で作るキャッシュ
 __pycache__/
 
-# データフォルダ(git 管理外)
-listed_stocks/
+# データフォルダ(git 管理外)。追加銘柄のファイル(利用者が編集する。core_user_symbols.py)だけは管理する
+listed_stocks/*
+!listed_stocks/user_symbols.csv
 stock_database/
 fundamentals_database/
 

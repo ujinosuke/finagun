@@ -54,7 +54,9 @@
                                   UTF-8 BOM 付きで Excel で開ける)に書き出す。保有一覧は書き出さない
                     インポート    エクスポートした CSV か、コードだけのテキスト・CSV(7203・AAPL・USDJPY などの混在可)を
                                   取り込む。グループの列がない行は、確認の画面で選んだグループに入れる。
-                                  取り込む前に、追加されるグループと銘柄数・取り込めない行を確認に出す
+                                  取り込む前に、追加されるグループと銘柄数・取り込めない行を確認に出す。
+                                  見つからない米国のティッカー(ANT など)は、確認の画面でチェックを入れると Yahoo で調べ、
+                                  あれば米国の追加銘柄(listed_stocks/user_symbols.csv)に登録して株価を取ってから取り込む
     印              グループの表示で、♥ ハート / ▲ 上げ / ▼ 下げ を付け外しする(いいね は出さない)。
                     上げと下げはどちらか 1 つ(もう一度押すと外れる)。印は銘柄ごとに watchlist.json の
                     marks に保存し、次の起動でも残る(同じ銘柄なら、どのグループでも同じ印)
@@ -73,7 +75,8 @@ from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, load_settings, update_settings
 from core_thumbnails import current_style
 from core_asset_value import asset_mtime, load_holdings
-from core_gather import csv_path_for, load_saved, resolve_code
+from core_gather import GatherBusy, GatherCancelled, csv_path_for, gather, load_saved, resolve_code
+from core_listup_us import apply_user_symbols
 from core_markets import display_code, format_change, format_price, is_fx, is_rate
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
@@ -81,7 +84,10 @@ from core_watchlist import (
     parse_groups, parse_marks, read_watchlist, remove_codes, rename_group, set_marks, watchlist_mtime,
     write_selected,
 )
-from core_watchlist_io import apply_import, code_resolver, parse_import, plan_import, read_import_text, write_export
+from core_user_symbols import append_user_symbols, lookup_us_ticker
+from core_watchlist_io import (
+    apply_import, code_resolver, parse_import, plan_import, read_import_text, unknown_tickers, write_export,
+)
 from gui_menu import SHOWING, MenuAction, bind_tree, popup_stock_menu
 from gui_thumbgrid import ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import StockSearchBox
@@ -131,16 +137,21 @@ class ImportDialog(tk.Toplevel):
     """インポートの確認。グループの列がない行の取り込み先を選び、追加されるグループと銘柄数を見てから取り込む。
 
     result は取り込むときの予定(core_watchlist_io.ImportPlan)。取り消したときは None。
+    group は取り込み先に選んだグループ。register は、見つからない米国のティッカー(unknown)を
+    追加銘柄として登録してから取り込むか(チェックを入れたとき True)。
     """
 
     def __init__(self, parent, file_name: str, group_names: list[str], default: str, plan_for,
-                 needs_group: bool):
+                 needs_group: bool, unknown: list[str] | None = None):
         super().__init__(parent)
         self.title("ウォッチリストのインポート")
         self.transient(parent.winfo_toplevel())
         self.resizable(False, False)
         self.plan_for = plan_for
         self.result = None
+        self.group = default
+        self.unknown = unknown or []
+        self.register_var = tk.BooleanVar(value=False)
         frame = ttk.Frame(self, padding=PAD * 2)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=f"{file_name} を取り込みます。", justify="left").pack(side="top", anchor="w")
@@ -157,6 +168,14 @@ class ImportDialog(tk.Toplevel):
         self.summary_var = tk.StringVar()
         ttk.Label(frame, textvariable=self.summary_var, justify="left", wraplength=520).pack(
             side="top", anchor="w", pady=(PAD, PAD))
+        if self.unknown:  # 見つからない米国のティッカーは、Yahoo で調べて追加銘柄に登録できる
+            names = " ".join(code.removeprefix("U_") for code in self.unknown[:10])
+            more = f" ほか {len(self.unknown) - 10}" if len(self.unknown) > 10 else ""
+            ttk.Checkbutton(
+                frame, variable=self.register_var, command=self._update,
+                text=f"見つからない米国のティッカー {len(self.unknown)} 件({names}{more})を Yahoo で調べ、\n"
+                     "あれば米国の追加銘柄(listed_stocks/user_symbols.csv)に登録して取り込む",
+            ).pack(side="top", anchor="w", pady=(0, PAD))
         buttons = ttk.Frame(frame)
         buttons.pack(side="top", anchor="e")
         self.ok_button = ttk.Button(buttons, text="取り込む", style="Accent.TButton", command=self._accept)
@@ -178,12 +197,21 @@ class ImportDialog(tk.Toplevel):
             return
         self.plan = self.plan_for(name)
         self.summary_var.set(self.plan.summary())
-        self.ok_button.state(["disabled"] if self.plan.empty else ["!disabled"])
+        self.ok_button.state(["!disabled"] if self._acceptable() else ["disabled"])
+
+    def _acceptable(self) -> bool:
+        """取り込めることがあるか(予定に変化がある、または追加銘柄の登録を選んだ)。"""
+        return self.plan is not None and (not self.plan.empty or (bool(self.unknown) and self.register_var.get()))
 
     def _accept(self) -> None:
-        if self.plan is not None and not self.plan.empty:
+        if self._acceptable():
             self.result = self.plan
+            self.group = self.group_var.get().strip()
             self.destroy()
+
+    @property
+    def register(self) -> bool:
+        return bool(self.unknown) and self.register_var.get()
 
 
 class WatchlistFrame(ttk.Frame):
@@ -587,9 +615,20 @@ class WatchlistFrame(ttk.Frame):
         def plan_for(group: str):
             return plan_import(items, problems, saved, self.marks, group, resolve)
 
-        plan = ImportDialog(self, Path(path).name, [g["name"] for g in saved], default, plan_for,
-                            needs_group=any(item.group is None for item in items)).result
+        unknown = unknown_tickers(plan_for(default))
+        dialog = ImportDialog(self, Path(path).name, [g["name"] for g in saved], default, plan_for,
+                              needs_group=any(item.group is None for item in items), unknown=unknown)
+        plan = dialog.result
         if plan is None:
+            return
+        registered: list[str] = []
+        if dialog.register:
+            registered = self._register_user_symbols(unknown)
+            if registered:  # 一覧が増えたので、コードを解釈し直して予定を作り直す
+                resolve = code_resolver(set(self.listed.index), lambda code: csv_path_for(code).exists())
+                plan = plan_for(dialog.group)
+        if plan.empty:
+            self.status_var.set("取り込む銘柄はありませんでした(見つからないティッカーは、Yahoo にもありませんでした)。")
             return
         try:
             groups = apply_import(plan)
@@ -605,8 +644,46 @@ class WatchlistFrame(ttk.Frame):
         self._refresh_grid()
         self.save()
         skipped = f"、取り込めない行 {len(plan.problems)}" if plan.problems else ""
-        self.status_var.set(f"{plan.added} 銘柄を取り込みました(新しいグループ {len(plan.new_groups)}、"
+        added = (f"追加銘柄に {' '.join(display_code(c) for c in registered)} を登録し、" if registered else "")
+        self.status_var.set(f"{added}{plan.added} 銘柄を取り込みました(新しいグループ {len(plan.new_groups)}、"
                             f"印 {len(plan.marks)}、登録済み {plan.duplicates}{skipped})。")
+
+    def _register_user_symbols(self, codes: list[str]) -> list[str]:
+        """米国のティッカーを Yahoo で調べ、あれば追加銘柄のファイルに足して米国の銘柄一覧に反映し、株価も取る。
+
+        登録した銘柄キーを返す。一覧・検索の候補も読み直す。株価を取れなかったとき(別の画面でデータ更新中など)は、
+        次のデータ更新で取る。
+        """
+        top = self.winfo_toplevel()
+        top.configure(cursor="watch")
+        try:
+            found = []
+            for i, code in enumerate(codes, start=1):
+                self.status_var.set(f"Yahoo で調べています… {i}/{len(codes)} {display_code(code)}")
+                self.update()
+                symbol = lookup_us_ticker(code)
+                if symbol is not None:
+                    found.append(symbol)
+            if not found:
+                return []
+            try:
+                append_user_symbols(found)
+                apply_user_symbols()
+            except (OSError, KeyError, ValueError) as e:  # FileNotFoundError(米国の一覧がない)も OSError
+                messagebox.showerror("fina_watchlist", f"追加銘柄を登録できません。\n{e}", parent=self)
+                return []
+            codes = [s.code for s in found]
+            self.status_var.set(f"株価を取得しています… {' '.join(display_code(c) for c in codes)}")
+            self.update()
+            try:
+                gather(codes, on_progress=lambda done, total: None)
+            except (GatherBusy, GatherCancelled):
+                pass  # 次のデータ更新で取る
+            self.listed = load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True)
+            self.search.index = stock_index(self.listed)
+            return codes
+        finally:
+            top.configure(cursor="")
 
     # ---- 銘柄の一覧 ----
 

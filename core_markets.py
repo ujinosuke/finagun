@@ -67,23 +67,12 @@ SYNTHETICS = {
     "U_N225USD": ("U_N225", "F_USDJPY", "N225USD", "日経平均 ドル建て(NIKKEI JPYUSD)"),
 }
 
-US_ETF_MARKET = "米国ETF"  # 米国の銘柄一覧で、追加した ETF の行の「市場・商品区分」
+US_ETF_MARKET = "米国ETF"  # 米国の銘柄一覧で、追加銘柄の ETF の行の「市場・商品区分」
 US_ADR_MARKET = "ADR"      # 同じく、米国に上場している外国企業の預託証券(ADR)
-US_STOCK_MARKET = "米国株"  # 同じく、構成銘柄ではない米国の個別株
-# 構成銘柄(S&P 500・Nasdaq-100)とは別に、米国の銘柄一覧に必ず載せる銘柄
-# (銘柄キー -> (名前、市場・商品区分、セクター、サブ業種))。core_listup_us.py を実行し直しても消えない。
-# 構成銘柄にも入っている銘柄は、構成銘柄の行を残す(区分は S&P 500 などのまま)
-US_EXTRAS = {
-    "U_TSM": ("Taiwan Semiconductor Manufacturing", US_ADR_MARKET, "Information Technology", "Semiconductors"),
-    "U_SPCX": ("Space Exploration Technologies (SpaceX)", US_STOCK_MARKET, "Industrials", "Aerospace & Defense"),
-    "U_SOXL": ("Direxion Daily Semiconductor Bull 3X", US_ETF_MARKET, "-", "-"),
-    "U_SOXS": ("Direxion Daily Semiconductor Bear 3X", US_ETF_MARKET, "-", "-"),
-    "U_HYG": ("iShares iBoxx $ High Yield Corporate Bond ETF", US_ETF_MARKET, "-", "-"),
-    "U_XLRE": ("Real Estate Select Sector SPDR Fund", US_ETF_MARKET, "-", "-"),
-    "U_VTV": ("Vanguard Value ETF", US_ETF_MARKET, "-", "-"),
-    "U_TLT": ("iShares 20+ Year Treasury Bond ETF", US_ETF_MARKET, "-", "-"),
-    "U_VTI": ("Vanguard Total Stock Market ETF", US_ETF_MARKET, "-", "-"),
-}
+US_STOCK_MARKET = "米国株"  # 同じく、構成銘柄ではない米国の個別株(追加銘柄の区分の既定)
+# 追加銘柄(構成銘柄とは別に、米国の銘柄一覧に載せる銘柄)の区分。追加銘柄は利用者が編集するファイル
+# listed_stocks/user_symbols.csv に持つ(core_user_symbols.py)
+USER_MARKETS = (US_STOCK_MARKET, US_ETF_MARKET, US_ADR_MARKET)
 
 
 RATE_PREFIX = "R_"
@@ -363,11 +352,6 @@ def session_of(code: str) -> tuple[ZoneInfo, int]:
 def is_synthetic(code: str) -> bool:
     """合成の指標(SYNTHETICS。Yahoo からは取らず、保存済みの CSV から作る)か。"""
     return code in SYNTHETICS
-
-
-def is_etf(code: str) -> bool:
-    """米国の追加銘柄のうちの ETF か(会社指標を取らない)。"""
-    return code in US_EXTRAS and US_EXTRAS[code][1] == US_ETF_MARKET
 
 
 def us_code(ticker: str) -> str:
