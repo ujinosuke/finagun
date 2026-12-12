@@ -1,0 +1,760 @@
+"""会社指標の材料(決算・株式数・配当など)の保存と、指標(PER・PBR・EV/EBITDA など)の計算。GUI を含まない部分。
+
+計画は pico_doc の fundamentals-store-plan.md、指示は pico_26121200_fundamentals_store_implementation.md(Phase 1)を参照。
+
+保存先と形式
+    fundamentals_database/(データフォルダの中。stock_database と並ぶ)に、1 銘柄 1 ファイルの YAML で保存する(例: 7203.yaml)。
+    年次の決算(annual。古い順)は 2 層で持つ。
+        raw          yfinance の income_stmt・balance_sheet・cashflow で取れた行を全部そのまま(円単位。値のない行は持たない)
+        normalized   計算に使う項目だけ名前をそろえたもの(NORMALIZED_ITEMS。取れなければ null)
+    quarterly は置き場だけ(今は取得しない)。snapshot は info から取った直近値(発行済株式数・1 株配当・Yahoo の指標)。
+    取得できなかった銘柄も error に理由を入れて保存する(前に取れていた決算・直近値は残す)。全体は止めない。
+    今は東証だけ。米国株・金利・FX・コモディティ・暗号通貨のキーは「未対応」として取りに行かない。
+
+正規化の行(先にあるものを使う。yfinance の実データで確かめて決めた)
+    revenue                売上高      Total Revenue → Operating Revenue(東証の銘柄は Total Revenue がないことが多い)
+    operating_income       営業利益    Operating Income(EBIT で代用しない)
+    net_income             純利益      Net Income → Net Income Common Stockholders(親会社株主に帰属する純利益)
+    equity                 自己資本    Stockholders Equity → Common Stock Equity
+    total_assets           総資産      Total Assets
+    interest_bearing_debt  有利子負債  Long Term Debt + Current Debt(借入金 + 社債。リース負債を含まない)。
+                                       どちらもなければ Total Debt − Capital Lease Obligations
+                                       (Yahoo の Total Debt はリース負債を含むので、そのままは使わない)
+    cash                   現金等      Cash And Cash Equivalents + Other Short Term Investments
+                                       (なければ Cash Cash Equivalents And Short Term Investments)
+    depreciation           減価償却費  Depreciation And Amortization → Depreciation Amortization Depletion
+                                       → Depreciation(cashflow)→ Reconciled Depreciation(income_stmt)
+    shares                 株式数      Ordinary Shares Number(自己株式を除く)→ Share Issued − Treasury Shares Number
+
+指標(metrics)
+    source="local"(その場計算)は、保存した材料と、呼び出し側が渡す株価(日足 CSV の最新の終値など)から計算する。
+    このモジュールは株価データを読まない。どの期の決算も、直近の期(annual の最後)を使う。
+        EPS = 純利益 ÷ その期の株式数、BPS = 自己資本 ÷ その期の株式数(期の株式数がなければ snapshot の発行済株式数)
+        PER = 株価 ÷ EPS(EPS が 0 以下なら None)
+        平均 EPS PER = 株価 ÷ 直近 3 期の EPS の平均(3 期そろわない、または平均が 0 以下なら None)
+        PBR = 株価 ÷ BPS、PSR = 時価総額 ÷ 売上高
+        時価総額 = 株価 × 発行済株式数(snapshot。なければ直近の期の株式数)
+        EV = 時価総額 + 有利子負債(借入金 + 社債)−(現金・預金 + 短期有価証券)。リース負債は入れない。
+             貸借対照表があって有利子負債・現金の行がないときは 0 とみなす
+        EV/売上 = EV ÷ 売上高、EV/EBITDA = EV ÷ (営業利益 + 減価償却費)(EBITDA が 0 以下なら None)
+        ROE = 純利益 ÷ 自己資本(期末)、自己資本比率 = 自己資本 ÷ 総資産、営業利益率 = 営業利益 ÷ 売上高
+        配当利回り = snapshot の 1 株配当 ÷ 株価
+    source="yahoo"(ネットの値)は、取得したときの Yahoo の値(snapshot.yahoo_metrics)を返し、as_of に取得日時を入れる。
+    Yahoo にない指標(平均 EPS PER・自己資本比率)は、yahoo でもその場計算の値を返す。
+    予想 PER は材料(会社予想の利益)を持たないので、local でも Yahoo の値を返す。
+EV 系が合わない業種
+    銀行・保険・証券(借入や預り金が商売の道具で、EV の「有利子負債 − 現金」が企業価値の意味を持たない)と REIT は、
+    EV/売上・EV/EBITDA を出さない(ev_applicable。業種は東証の銘柄一覧の 33 業種区分・市場・商品区分で判定する)。
+    比率(ROE・自己資本比率・営業利益率・配当利回り)は % で返す。
+    source を省くと settings.json の fundamentals_source(既定は "local")に従う。
+
+使い方(コマンド):
+    python core_fundamentals.py 7203 7716   # 指定した銘柄を取得して保存する
+    python core_fundamentals.py --all       # 東証の全銘柄。取得日時の古い順(未取得が先)。REFRESH_DAYS 日以内に取った銘柄は飛ばす
+    python core_fundamentals.py --status    # 保存済みの件数・鮮度・失敗の件数
+    python core_fundamentals.py --test      # 計算の確認(通信しない)
+
+使い方(他のプログラムから):
+    f = load_fundamentals("7203")                 # 保存がなければ None
+    m = metrics(f, price=3365.0, price_date="2026-12-11")
+    m.values["per"], m.values["ev_ebitda"], m.as_of
+"""
+
+import argparse
+import logging
+import math
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import yaml
+import yfinance as yf
+
+from core_markets import JP, market_of
+from core_settings import current_settings, data_root
+
+FUNDAMENTALS_DIR = data_root() / "fundamentals_database"
+SOURCE = "yfinance"
+REFRESH_DAYS = 7     # --all で、この日数以内に取得した銘柄は飛ばす(中断したあとの再開にも使う)
+WORKERS = 2          # 同時に取得する銘柄数(Yahoo への負荷を考えて控えめにする)
+RETRY_WAIT = 60      # Yahoo のアクセス制限に当たったとき、取り直すまで待つ秒数
+FETCH_INTERVAL = 1.0  # まとめて取るとき、1 銘柄ごとにあける秒数(同時に取る銘柄ごと。アクセス制限を避けるため)
+AVERAGE_EPS_YEARS = 3
+
+NOT_SUPPORTED = "東証以外(米国株・金利・FX・コモディティ・暗号通貨)の会社指標は未対応です"
+
+# 取得できなかった銘柄について yfinance が出すエラー表示を抑える(結果はこのプログラムで表示する)
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
+# 生データ層の決算書(保存する名前 -> yfinance の Ticker の属性。年次)
+STATEMENTS = {"income": "income_stmt", "balance": "balance_sheet", "cashflow": "cashflow"}
+
+# 正規化層の項目(保存する順)
+NORMALIZED_ITEMS = ("revenue", "operating_income", "net_income", "equity", "total_assets",
+                    "interest_bearing_debt", "cash", "depreciation", "shares")
+
+# snapshot.yahoo_metrics の項目 -> info のキー(取ったままの値で保存する。単位の直しは metrics で行う)
+YAHOO_METRICS = {
+    "per": "trailingPE",
+    "forward_per": "forwardPE",
+    "pbr": "priceToBook",
+    "psr": "priceToSalesTrailing12Months",
+    "ev_sales": "enterpriseToRevenue",
+    "ev_ebitda": "enterpriseToEbitda",
+    "dividend_yield": "dividendYield",      # yfinance はすでに %(2.96 = 2.96%)
+    "operating_margin": "operatingMargins",  # 比(0.21 = 21%)
+    "roe": "returnOnEquity",                 # 比(0.033 = 3.3%)
+    "price": "currentPrice",                 # Yahoo がその指標の計算に使った株価(いつの値かの目安)
+    "market_cap": "marketCap",
+}
+YAHOO_FRACTIONS = ("operating_margin", "roe")  # 比で来るので % にする項目
+
+# 計算する指標(この順で Metrics.values に入る)
+METRIC_KEYS = ("per", "per_avg3", "forward_per", "pbr", "psr", "ev_sales", "ev_ebitda",
+               "roe", "equity_ratio", "operating_margin", "dividend_yield", "market_cap", "ev")
+SOURCES = ("local", "yahoo")
+
+
+@dataclass(frozen=True)
+class AnnualPeriod:
+    """1 期分の年次決算。"""
+    end: str                          # 決算期末 "2026-03-31"
+    raw: dict                         # {"income": {行: 値}, "balance": {...}, "cashflow": {...}}
+    normalized: dict                  # {NORMALIZED_ITEMS の項目: 値 または None}
+
+    def item(self, name: str) -> float | None:
+        return self.normalized.get(name)
+
+
+@dataclass(frozen=True)
+class Fundamentals:
+    """1 銘柄の会社指標の材料。"""
+    code: str
+    currency: str = "JPY"
+    source: str = SOURCE
+    fetched_at: str = ""              # 最後に取得しようとした日時(失敗しても更新する)
+    error: str = ""
+    annual: list[AnnualPeriod] = field(default_factory=list)   # 古い順
+    quarterly: list = field(default_factory=list)              # 置き場だけ(今は取得しない)
+    snapshot: dict = field(default_factory=dict)               # 直近値(fetched_at・shares_outstanding・dividend_per_share・yahoo_metrics)
+
+    @property
+    def latest(self) -> AnnualPeriod | None:
+        return self.annual[-1] if self.annual else None
+
+
+@dataclass(frozen=True)
+class Metrics:
+    """指標の計算結果。values は METRIC_KEYS の項目 -> 値(出せなければ None)。"""
+    values: dict
+    source: str            # "local"・"yahoo"
+    as_of: str = ""        # local: 渡された株価の日付、yahoo: Yahoo の値を取得した日時
+    period_end: str = ""   # 使った決算期末
+    error: str = ""
+
+
+# ---- 数値・行の扱い ----
+
+def _number(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _plain(value) -> int | float | None:
+    """YAML に書く数値。整数の値は int にする(3848098000000.0 → 3848098000000。読みやすいため)。"""
+    number = _number(value)
+    if number is None:
+        return None
+    return int(number) if number.is_integer() and abs(number) < 1e18 else number
+
+
+def _first(rows: dict, names: tuple[str, ...]) -> float | None:
+    """rows の中で、names のうち先にある行の値。"""
+    return next((v for name in names if (v := _number(rows.get(name))) is not None), None)
+
+
+def _total(*values: float | None) -> float | None:
+    """値のあるものの合計。どれもなければ None。"""
+    present = [v for v in values if v is not None]
+    return sum(present) if present else None
+
+
+def normalize(raw: dict) -> dict:
+    """生データ層(1 期分)から正規化層を作る。行の選び方はモジュールの説明を参照。"""
+    income = raw.get("income") or {}
+    balance = raw.get("balance") or {}
+    cashflow = raw.get("cashflow") or {}
+
+    debt = _total(_number(balance.get("Long Term Debt")), _number(balance.get("Current Debt")))
+    if debt is None and (total_debt := _number(balance.get("Total Debt"))) is not None:
+        debt = total_debt - (_number(balance.get("Capital Lease Obligations")) or 0)
+
+    cash = _number(balance.get("Cash And Cash Equivalents"))
+    if cash is not None:
+        cash += _number(balance.get("Other Short Term Investments")) or 0
+    else:
+        cash = _number(balance.get("Cash Cash Equivalents And Short Term Investments"))
+
+    depreciation = _first(cashflow, ("Depreciation And Amortization", "Depreciation Amortization Depletion",
+                                     "Depreciation"))
+    if depreciation is None:
+        depreciation = _first(income, ("Reconciled Depreciation",))
+
+    shares = _first(balance, ("Ordinary Shares Number",))
+    if shares is None and (issued := _number(balance.get("Share Issued"))) is not None:
+        shares = issued - (_number(balance.get("Treasury Shares Number")) or 0)
+
+    values = {
+        "revenue": _first(income, ("Total Revenue", "Operating Revenue")),
+        "operating_income": _first(income, ("Operating Income",)),
+        "net_income": _first(income, ("Net Income", "Net Income Common Stockholders")),
+        "equity": _first(balance, ("Stockholders Equity", "Common Stock Equity")),
+        "total_assets": _first(balance, ("Total Assets",)),
+        "interest_bearing_debt": debt,
+        "cash": cash,
+        "depreciation": depreciation,
+        "shares": shares,
+    }
+    return {name: _plain(values[name]) for name in NORMALIZED_ITEMS}
+
+
+def annual_from_statements(statements: dict[str, pd.DataFrame | None]) -> list[AnnualPeriod]:
+    """yfinance の年次の決算書(income・balance・cashflow)を、期ごとの AnnualPeriod(古い順)にする。"""
+    periods: dict[str, dict] = {}
+    for name in STATEMENTS:
+        frame = statements.get(name)
+        if frame is None or frame.empty:
+            continue
+        for column in frame.columns:
+            try:
+                end = f"{pd.Timestamp(column):%Y-%m-%d}"
+            except (TypeError, ValueError):
+                continue
+            rows = {str(row): v for row, value in frame[column].items() if (v := _plain(value)) is not None}
+            if rows:
+                periods.setdefault(end, {})[name] = rows
+    annual = []
+    for end in sorted(periods):
+        raw = {name: periods[end].get(name, {}) for name in STATEMENTS}
+        normalized = normalize(raw)
+        if all(v is None for v in normalized.values()):
+            continue  # 古い期は、関係ない行が少し残っているだけのことがある
+        annual.append(AnnualPeriod(end, raw, normalized))
+    return annual
+
+
+# ---- 取得 ----
+
+class RateLimited(Exception):
+    """Yahoo のアクセス制限に当たった(時間をおいて取り直す)。"""
+
+
+def _is_rate_limited(error: Exception) -> bool:
+    return type(error).__name__ == "YFRateLimitError" or "Too Many Requests" in str(error)
+
+
+def _info_blocked(info: dict) -> bool:
+    """info が中身のない形か。アクセス制限中は、例外にならずに {'trailingPegRatio': None} だけが返る。"""
+    return not any(info.get(key) for key in ("symbol", "quoteType", "shortName", "longName"))
+
+
+def fetch_fundamentals(code: str, previous: "Fundamentals | None" = None) -> Fundamentals:
+    """yfinance から 1 銘柄の材料を取得する(例外は出さない)。
+
+    取れなかったときは error に理由を入れ、previous(前に保存したもの)の決算・直近値を残して返す。
+    Yahoo のアクセス制限に当たったときだけは RateLimited を出す(保存せず、時間をおいて取り直すため)。
+    """
+    now = datetime.now().isoformat(timespec="seconds")
+    if market_of(code) is not JP:
+        return Fundamentals(code, market_of(code).currency, fetched_at=now, error=NOT_SUPPORTED)
+
+    def failed(reason: str) -> Fundamentals:
+        if previous is None:
+            return Fundamentals(code, fetched_at=now, error=reason)
+        return Fundamentals(code, previous.currency, SOURCE, now, reason, previous.annual, previous.quarterly,
+                            previous.snapshot)
+
+    ticker = yf.Ticker(f"{code}.T")
+    statements = {}
+    errors = []
+    for name, attribute in STATEMENTS.items():
+        try:
+            statements[name] = getattr(ticker, attribute)
+        except Exception as e:  # noqa: BLE001  通信の失敗など
+            if _is_rate_limited(e):
+                raise RateLimited(str(e)) from e  # 呼び出し側で待って取り直す
+            statements[name] = None
+            errors.append(f"{name}: {type(e).__name__}: {e}")
+    try:
+        info = ticker.info or {}
+    except Exception as e:  # noqa: BLE001
+        if _is_rate_limited(e):
+            raise RateLimited(str(e)) from e
+        info = {}
+        errors.append(f"info: {type(e).__name__}: {e}")
+
+    annual = annual_from_statements(statements)
+    if not annual:
+        return failed("; ".join(errors) or "財務諸表のデータがありません")
+    if _info_blocked(info) and not errors:
+        # 決算書はあるのに info だけが空なのは、info の認証(crumb)がアクセス制限で取れていないとき
+        raise RateLimited("Yahoo の直近値(info)が取れません(アクセス制限の可能性)")
+
+    yahoo = {key: _plain(info.get(info_key)) for key, info_key in YAHOO_METRICS.items()}
+    if yahoo["price"] is None:
+        yahoo["price"] = _plain(info.get("regularMarketPrice"))
+    dividend = _number(info.get("dividendRate"))
+    if dividend is None:
+        dividend = _number(info.get("trailingAnnualDividendRate"))
+    snapshot = {
+        "fetched_at": now,
+        "shares_outstanding": _plain(info.get("sharesOutstanding")),
+        "dividend_per_share": _plain(dividend),   # 年間の 1 株配当(会社予想。なければ過去 12 か月の実績)
+        "yahoo_metrics": yahoo,
+    }
+    currency = info.get("financialCurrency") if isinstance(info.get("financialCurrency"), str) else "JPY"
+    error = "; ".join(errors)
+    if not error and all(v is None for v in yahoo.values()):
+        error = "Yahoo の直近値(info)が取れません"
+    return Fundamentals(code, currency, SOURCE, now, error, annual, [], snapshot)
+
+
+# ---- 保存・読み込み(YAML) ----
+
+_Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)   # C 版があれば速い方を使う
+_Dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def path_for(code: str) -> Path:
+    """銘柄の保存ファイル("7203" -> fundamentals_database/7203.yaml)。"""
+    return FUNDAMENTALS_DIR / f"{code}.yaml"
+
+
+def to_dict(f: Fundamentals) -> dict:
+    return {
+        "code": f.code,
+        "currency": f.currency,
+        "source": f.source,
+        "fetched_at": f.fetched_at,
+        "error": f.error,
+        "annual": [{"end": p.end, "raw": p.raw, "normalized": p.normalized} for p in f.annual],
+        "quarterly": list(f.quarterly),
+        "snapshot": f.snapshot,
+    }
+
+
+def _text(value) -> str:
+    """文字列で持つ項目。YAML が日付・数に読んだもの(引用符のない 2026-03-31 や 7203)も文字列に戻す。"""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return "" if value is None else str(value)
+
+
+def from_dict(data) -> Fundamentals | None:
+    """読み込んだ YAML を Fundamentals に直す。形がおかしければ None。"""
+    if not isinstance(data, dict) or data.get("code") is None:
+        return None
+    annual = []
+    for item in data.get("annual") if isinstance(data.get("annual"), list) else []:
+        if not isinstance(item, dict) or item.get("end") is None:
+            continue
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+        raw = {name: {str(k): v for k, v in rows.items() if _number(v) is not None}
+               for name, rows in raw.items() if isinstance(rows, dict)}
+        normalized = item.get("normalized") if isinstance(item.get("normalized"), dict) else {}
+        normalized = {name: _plain(normalized.get(name)) for name in NORMALIZED_ITEMS}
+        annual.append(AnnualPeriod(_text(item["end"])[:10], raw, normalized))
+    snapshot = data.get("snapshot") if isinstance(data.get("snapshot"), dict) else {}
+    if "fetched_at" in snapshot:
+        snapshot = {**snapshot, "fetched_at": _text(snapshot["fetched_at"])}
+    return Fundamentals(
+        code=_text(data["code"]),
+        currency=_text(data.get("currency")) or "JPY",
+        source=_text(data.get("source")) or SOURCE,
+        fetched_at=_text(data.get("fetched_at")),
+        error=_text(data.get("error")),
+        annual=sorted(annual, key=lambda p: p.end),
+        quarterly=data.get("quarterly") if isinstance(data.get("quarterly"), list) else [],
+        snapshot=snapshot,
+    )
+
+
+def save_fundamentals(f: Fundamentals, directory: Path | None = None) -> Path:
+    """1 銘柄を保存する。途中で止まっても元のファイルが壊れないよう、別のファイルから置き換える。"""
+    directory = directory or FUNDAMENTALS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{f.code}.yaml"
+    temporary = path.with_name(path.name + ".tmp")
+    with open(temporary, "w", encoding="utf-8") as file:
+        yaml.dump(to_dict(f), file, Dumper=_Dumper, allow_unicode=True, sort_keys=False,
+                  default_flow_style=False, width=1000)
+    os.replace(temporary, path)
+    return path
+
+
+def load_fundamentals(code: str, directory: Path | None = None) -> Fundamentals | None:
+    """保存した 1 銘柄を読む。ない・壊れているときは None。"""
+    path = (directory or FUNDAMENTALS_DIR) / f"{code}.yaml"
+    try:
+        with open(path, encoding="utf-8") as file:
+            return from_dict(yaml.load(file, Loader=_Loader))
+    except (OSError, yaml.YAMLError):
+        return None
+
+
+def saved_codes(directory: Path | None = None) -> list[str]:
+    """保存してある銘柄のキー。"""
+    directory = directory or FUNDAMENTALS_DIR
+    return sorted(p.stem for p in directory.glob("*.yaml")) if directory.exists() else []
+
+
+# ---- 指標 ----
+
+def _ratio(numerator: float | None, denominator: float | None, positive: bool = True) -> float | None:
+    """numerator ÷ denominator。positive なら分母が 0 以下のとき None(マイナスの PER などは出さない)。"""
+    if numerator is None or denominator is None or denominator == 0 or (positive and denominator < 0):
+        return None
+    return numerator / denominator
+
+
+def _percent(value: float | None) -> float | None:
+    return None if value is None else value * 100
+
+
+def _period_shares(f: Fundamentals, period: AnnualPeriod) -> float | None:
+    """その期の株式数。期の値がなければ snapshot の発行済株式数。"""
+    return period.item("shares") or _number(f.snapshot.get("shares_outstanding"))
+
+
+def eps_of(f: Fundamentals, period: AnnualPeriod) -> float | None:
+    """その期の EPS(純利益 ÷ 株式数)。"""
+    return _ratio(period.item("net_income"), _period_shares(f, period))
+
+
+def local_metrics(f: Fundamentals, price: float | None) -> dict:
+    """その場計算の指標(METRIC_KEYS -> 値)。予想 PER だけは Yahoo の値(材料を持てないため)。"""
+    values = dict.fromkeys(METRIC_KEYS)
+    values["forward_per"] = yahoo_values(f)["forward_per"]
+    latest = f.latest
+    if latest is None:
+        return values
+    get = latest.item
+    revenue, operating_income, net_income = get("revenue"), get("operating_income"), get("net_income")
+    equity, total_assets = get("equity"), get("total_assets")
+
+    values["roe"] = _percent(_ratio(net_income, equity))
+    values["equity_ratio"] = _percent(_ratio(equity, total_assets))
+    values["operating_margin"] = _percent(_ratio(operating_income, revenue))
+
+    price = _number(price)
+    if price is None or price <= 0:
+        return values
+    values["per"] = _ratio(price, eps_of(f, latest))
+    recent = f.annual[-AVERAGE_EPS_YEARS:]
+    # 赤字の期(EPS がマイナス)も平均に入れる(eps_of は分母の株式数だけを見るので、純利益のマイナスは残る)
+    eps_list = [eps_of(f, p) for p in recent]
+    if len(eps_list) == AVERAGE_EPS_YEARS and all(e is not None for e in eps_list):
+        values["per_avg3"] = _ratio(price, sum(eps_list) / AVERAGE_EPS_YEARS)
+    values["pbr"] = _ratio(price, _ratio(equity, _period_shares(f, latest)))
+
+    shares_now = _number(f.snapshot.get("shares_outstanding")) or get("shares")
+    market_cap = None if shares_now is None else price * shares_now
+    values["market_cap"] = market_cap
+    values["psr"] = _ratio(market_cap, revenue)
+    if market_cap is not None and total_assets is not None:  # 貸借対照表があれば、負債・現金の行がないのは 0 とみなす
+        ev = market_cap + (get("interest_bearing_debt") or 0) - (get("cash") or 0)
+        values["ev"] = ev
+        values["ev_sales"] = _ratio(ev, revenue)
+        depreciation = get("depreciation")
+        if operating_income is not None and depreciation is not None:
+            values["ev_ebitda"] = _ratio(ev, operating_income + depreciation)
+    values["dividend_yield"] = _percent(_ratio(_number(f.snapshot.get("dividend_per_share")), price))
+    return values
+
+
+def yahoo_values(f: Fundamentals) -> dict:
+    """snapshot に保存した Yahoo の値(METRIC_KEYS -> 値。比率は %)。Yahoo にない項目は None。"""
+    saved = f.snapshot.get("yahoo_metrics") if isinstance(f.snapshot.get("yahoo_metrics"), dict) else {}
+    values = dict.fromkeys(METRIC_KEYS)
+    for key in YAHOO_METRICS:
+        if key in values:
+            value = _number(saved.get(key))
+            values[key] = _percent(value) if key in YAHOO_FRACTIONS else value
+    return values
+
+
+def metrics(f: Fundamentals | None, price: float | None = None, source: str | None = None,
+            price_date: str = "") -> Metrics:
+    """指標を計算する。source は "local"(その場計算)・"yahoo"(ネットの値)。省くと settings.json の設定。
+
+    price は呼び出し側が渡す株価(日足 CSV の最新の終値など)。price_date はその日付(as_of に入れる)。
+    """
+    source = source or current_settings().fundamentals_source
+    if source not in SOURCES:
+        source = "local"
+    if f is None:
+        return Metrics(dict.fromkeys(METRIC_KEYS), source, error="会社指標のデータがありません")
+    local = local_metrics(f, price)
+    period_end = f.latest.end if f.latest else ""
+    if source == "yahoo":
+        values = yahoo_values(f)
+        for key in ("per_avg3", "equity_ratio"):  # Yahoo にない指標は、その場計算の値を使う
+            values[key] = local[key]
+        return Metrics(values, source, f.snapshot.get("fetched_at", "") or f.fetched_at, period_end, f.error)
+    return Metrics(local, source, price_date, period_end, f.error)
+
+
+# EV 系(EV/売上・EV/EBITDA)を出さない業種(東証の 33 業種区分)と、市場・商品区分の頭(REIT)
+EV_EXCLUDED_SECTORS = ("銀行業", "保険業", "証券、商品先物取引業")
+EV_EXCLUDED_MARKET_PREFIXES = ("REIT",)
+
+
+def ev_applicable(sector33: str | None, market: str | None = None) -> bool:
+    """EV 系の指標が意味を持つ業種か(銀行・保険・証券・REIT は False)。業種が分からなければ True。"""
+    if isinstance(sector33, str) and sector33 in EV_EXCLUDED_SECTORS:
+        return False
+    return not (isinstance(market, str) and market.startswith(EV_EXCLUDED_MARKET_PREFIXES))
+
+
+# ---- まとめて取得・状況 ----
+
+def jp_listed_codes() -> list[str]:
+    """東証の銘柄一覧(listed_stocks の最新の T????.csv)のうち、株式(内国株式・外国株式)のコード。
+
+    ETF・REIT・出資証券などは決算書がないので除く(PRO Market も除く。core_gather.EXCLUDED_MARKETS)。
+    """
+    from core_gather import EXCLUDED_MARKETS, latest_listed_stocks_csv  # 一覧を使うときだけ読む
+    listed = pd.read_csv(latest_listed_stocks_csv(JP), dtype=str, encoding="utf-8-sig")
+    market = listed["市場・商品区分"].fillna("")
+    stocks = listed[market.str.contains("株式") & ~market.isin(EXCLUDED_MARKETS)]
+    return stocks["コード"].dropna().tolist()
+
+
+def refresh_order(codes: list[str], directory: Path | None = None, refresh_days: int = REFRESH_DAYS,
+                  now: datetime | None = None) -> list[str]:
+    """取得する銘柄を、取得日時の古い順(未取得が先頭)に並べる。
+
+    refresh_days 日以内に取得した銘柄は除く。ただし失敗した銘柄(error あり)は、日時によらず取り直す。
+    """
+    limit = ((now or datetime.now()) - timedelta(days=refresh_days)).isoformat(timespec="seconds")
+    fetched, failed = {}, set()
+    for code in dict.fromkeys(codes):
+        saved = load_fundamentals(code, directory)
+        fetched[code] = saved.fetched_at if saved else ""
+        if saved is not None and saved.error:
+            failed.add(code)
+    targets = [c for c, at in fetched.items() if at < limit or c in failed]
+    return sorted(targets, key=lambda c: fetched[c])  # sorted は安定なので、同じ日時(未取得)は一覧の順
+
+
+def fetch_with_retry(code: str, directory: Path | None = None, wait: float = RETRY_WAIT) -> Fundamentals:
+    """1 銘柄を取得する。アクセス制限に当たったら wait 秒待って 1 回だけ取り直し、それでもだめなら RateLimited を出す。"""
+    previous = load_fundamentals(code, directory)
+    try:
+        return fetch_fundamentals(code, previous)
+    except RateLimited:
+        print(f"  {code}: Yahoo のアクセス制限に当たりました。{wait:.0f} 秒待って取り直します", flush=True)
+        time.sleep(wait)
+    return fetch_fundamentals(code, previous)
+
+
+def fetch_and_save(codes: list[str], workers: int = WORKERS,
+                   directory: Path | None = None) -> tuple[list[Fundamentals], str]:
+    """銘柄をまとめて取得し、1 銘柄ずつすぐ保存する(中断しても、それまでの分は残る)。
+
+    (失敗した銘柄, 中断の理由)を返す。アクセス制限が続いたら、残りは取らずに止める(理由に入れる)。
+    制限で取れなかった銘柄は保存しないので、もう一度実行すると続きから取る。
+    """
+    failures = []
+    total = len(codes)
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        def paced(code: str) -> Fundamentals:
+            try:
+                return fetch_with_retry(code, directory)
+            finally:
+                time.sleep(FETCH_INTERVAL)
+
+        futures = {pool.submit(paced, code): code for code in codes}
+        for done, future in enumerate(as_completed(futures), 1):
+            try:
+                f = future.result()
+            except RateLimited as e:
+                pool.shutdown(wait=True, cancel_futures=True)  # 取得中の銘柄は終わるのを待つ(保存はしない)
+                return failures, (f"Yahoo のアクセス制限が続くため、{done - 1} / {total} 銘柄で止めました({e})。"
+                                  "時間をおいて(30 分〜数時間)もう一度実行すると、続きから取得します。")
+            if f.error and market_of(f.code) is not JP:
+                failures.append(f)  # 未対応の市場は保存しない
+                print(f"[{done}/{total}] {f.code}: {f.error}", flush=True)
+                continue
+            save_fundamentals(f, directory)
+            if f.error:
+                failures.append(f)
+            latest = f.latest.end if f.latest else "—"
+            print(f"[{done}/{total}] {f.code}: {'失敗 ' + f.error if f.error else '保存'}"
+                  f"(年次 {len(f.annual)} 期、直近 {latest})", flush=True)
+    except KeyboardInterrupt:
+        print("中断しました。もう一度実行すると、続きから取得します。", flush=True)
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return failures, ""
+
+
+def print_failures(failures: list[Fundamentals]) -> None:
+    if not failures:
+        print("失敗した銘柄はありません。")
+        return
+    print(f"失敗した銘柄({len(failures)} 件):")
+    for f in sorted(failures, key=lambda f: f.code):
+        print(f"  {f.code}: {f.error}")
+
+
+def status(directory: Path | None = None, now: datetime | None = None) -> str:
+    """保存済みの件数・鮮度・失敗の件数を文字にする。"""
+    directory = directory or FUNDAMENTALS_DIR
+    now = now or datetime.now()
+    items = [f for code in saved_codes(directory) if (f := load_fundamentals(code, directory))]
+    lines = [f"保存先: {directory}", f"保存済み: {len(items)} 銘柄"]
+    buckets = {"1 日以内": 1, "7 日以内": 7, "30 日以内": 30, "90 日以内": 90}
+    counts = dict.fromkeys([*buckets, "それより前"], 0)
+    for f in items:
+        try:
+            age = now - datetime.fromisoformat(f.fetched_at)
+        except ValueError:
+            counts["それより前"] += 1
+            continue
+        name = next((n for n, days in buckets.items() if age <= timedelta(days=days)), "それより前")
+        counts[name] += 1
+    lines.append("取得日時: " + "、".join(f"{name} {count}" for name, count in counts.items()))
+    if items:
+        oldest = min(items, key=lambda f: f.fetched_at)
+        lines.append(f"一番古い取得: {oldest.fetched_at}({oldest.code})")
+    failed = [f for f in items if f.error]
+    no_data = [f for f in items if not f.annual]
+    lines.append(f"失敗(error あり): {len(failed)} 銘柄(うち決算が 1 期もない: {len(no_data)} 銘柄)")
+    try:
+        listed = jp_listed_codes()
+        saved = {f.code for f in items}
+        lines.append(f"東証の銘柄一覧のうち未取得: {sum(c not in saved for c in listed)} / {len(listed)} 銘柄")
+    except (OSError, ValueError, KeyError) as e:
+        lines.append(f"東証の銘柄一覧が読めません: {e}")
+    return "\n".join(lines)
+
+
+# ---- 確認 ----
+
+def _self_test() -> None:
+    """計算と保存を確かめる(通信しない)。python core_fundamentals.py --test"""
+    import tempfile
+
+    index = ["Total Revenue", "Operating Income", "Net Income"]
+    income = pd.DataFrame({pd.Timestamp("2025-03-31"): [1000.0, 100.0, 60.0],
+                           pd.Timestamp("2024-03-31"): [900.0, 80.0, -30.0],
+                           pd.Timestamp("2023-03-31"): [800.0, 70.0, 90.0],
+                           pd.Timestamp("2022-03-31"): [float("nan")] * 3}, index=index)
+    balance = pd.DataFrame({pd.Timestamp("2025-03-31"): [500.0, 2000.0, 150.0, 50.0, 0.0, 120.0, 30.0, 10.0],
+                            pd.Timestamp("2024-03-31"): [450.0, 1900.0, None, None, 160.0, 100.0, None, 10.0]},
+                           index=["Stockholders Equity", "Total Assets", "Long Term Debt", "Current Debt",
+                                  "Total Debt", "Cash And Cash Equivalents", "Other Short Term Investments",
+                                  "Ordinary Shares Number"])
+    balance.loc["Capital Lease Obligations"] = [5.0, 10.0]
+    cashflow = pd.DataFrame({pd.Timestamp("2025-03-31"): [40.0]}, index=["Depreciation And Amortization"])
+    annual = annual_from_statements({"income": income, "balance": balance, "cashflow": cashflow})
+    assert [p.end for p in annual] == ["2023-03-31", "2024-03-31", "2025-03-31"], [p.end for p in annual]
+    latest = annual[-1].normalized
+    assert latest["interest_bearing_debt"] == 200 and latest["cash"] == 150 and latest["depreciation"] == 40
+    assert annual[1].normalized["interest_bearing_debt"] == 150  # Total Debt − リース負債
+    assert annual[0].normalized["shares"] is None                 # 株式数の取れない期
+
+    f = Fundamentals("7203", fetched_at="2026-12-12T11:30:00", annual=annual,
+                     snapshot={"fetched_at": "2026-12-12T11:30:00", "shares_outstanding": 10,
+                               "dividend_per_share": 3,
+                               "yahoo_metrics": {"per": 9.5, "roe": 0.12, "dividend_yield": 2.5}})
+    v = metrics(f, price=120.0, source="local").values
+    assert abs(v["per"] - 120 / 6) < 1e-9                       # EPS = 60 ÷ 10
+    assert abs(v["per_avg3"] - 120 / ((90 / 10 + -30 / 10 + 60 / 10) / 3)) < 1e-9
+    assert abs(v["pbr"] - 120 / 50) < 1e-9 and abs(v["psr"] - 1200 / 1000) < 1e-9
+    assert v["ev"] == 1200 + 200 - 150 and abs(v["ev_ebitda"] - 1250 / 140) < 1e-9
+    assert abs(v["roe"] - 12) < 1e-9 and abs(v["equity_ratio"] - 25) < 1e-9
+    assert abs(v["operating_margin"] - 10) < 1e-9 and abs(v["dividend_yield"] - 2.5) < 1e-9
+    assert v["forward_per"] is None  # Yahoo の予想 PER がない
+    assert metrics(Fundamentals("1", annual=annual, snapshot={"yahoo_metrics": {"forward_per": 8.0}}),
+                   100.0, "local").values["forward_per"] == 8.0  # 予想 PER は local でも Yahoo の値
+    assert not ev_applicable("銀行業") and not ev_applicable("-", "REIT・ベンチャーファンド・カントリーファンド・インフラファンド")
+    assert ev_applicable("輸送用機器", "プライム（内国株式）") and ev_applicable(None)
+    # 赤字の直近期は PER を出さない。平均 EPS が 0 以下なら平均 EPS PER も出さない
+    loss = Fundamentals("1", annual=[AnnualPeriod(p.end, p.raw, {**p.normalized, "net_income": -1, "shares": 10})
+                                     for p in annual])
+    lv = metrics(loss, 100.0, "local").values
+    assert lv["per"] is None and lv["per_avg3"] is None
+    y = metrics(f, price=120.0, source="yahoo")
+    assert y.values["per"] == 9.5 and abs(y.values["roe"] - 12) < 1e-9 and y.values["dividend_yield"] == 2.5
+    assert y.values["per_avg3"] == v["per_avg3"] and y.as_of == "2026-12-12T11:30:00"
+    assert metrics(None, 100.0, "local").error
+
+    with tempfile.TemporaryDirectory() as directory:
+        directory = Path(directory)
+        save_fundamentals(f, directory)
+        text = (directory / "7203.yaml").read_text(encoding="utf-8")
+        assert "code: '7203'" in text and "end: '2025-03-31'" in text, text[:300]
+        assert load_fundamentals("7203", directory) == f
+        # 引用符のない日付・数のコードも文字列として読む
+        (directory / "0001.yaml").write_text("code: 0001A\nfetched_at: 2026-12-01\nannual:\n- end: 2025-03-31\n",
+                                             encoding="utf-8")
+        loaded = load_fundamentals("0001", directory)
+        assert loaded.fetched_at == "2026-12-01" and loaded.annual[0].end == "2025-03-31", loaded
+        order = refresh_order(["9999", "0001", "7203"], directory, now=datetime(2026, 12, 12, 12))
+        assert order == ["9999", "0001"], order  # 未取得が先、7203 は REFRESH_DAYS 以内なので飛ばす
+        save_fundamentals(Fundamentals("1111", fetched_at="2026-12-12T11:00:00", error="取れません"), directory)
+        order = refresh_order(["1111", "7203"], directory, now=datetime(2026, 12, 12, 12))
+        assert order == ["1111"], order  # 失敗した銘柄は、最近でも取り直す
+        assert _info_blocked({"trailingPegRatio": None}) and not _info_blocked({"symbol": "7203.T"})
+    print("core_fundamentals: すべての確認に通りました。")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="会社指標の材料(決算・株式数・配当)を yfinance から取得して保存する")
+    parser.add_argument("codes", nargs="*", help="銘柄コード(例: 7203 7716)")
+    parser.add_argument("--all", action="store_true", help="東証の全銘柄(取得日時の古い順。中断しても続きから)")
+    parser.add_argument("--days", type=int, default=REFRESH_DAYS,
+                        help=f"--all で、この日数以内に取得した銘柄は飛ばす(既定 {REFRESH_DAYS})")
+    parser.add_argument("--status", action="store_true", help="保存済みの件数・鮮度・失敗の件数を表示する")
+    parser.add_argument("--test", action="store_true", help="計算の確認(通信しない)")
+    args = parser.parse_args(argv)
+
+    if args.test:
+        _self_test()
+        return 0
+    if args.status:
+        print(status())
+        return 0
+    if args.all:
+        codes = refresh_order(jp_listed_codes(), refresh_days=args.days)
+        print(f"取得する銘柄: {len(codes)} 件(同時に {WORKERS} 銘柄)", flush=True)
+    elif args.codes:
+        codes = list(dict.fromkeys(args.codes))
+    else:
+        parser.print_help()
+        return 1
+    try:
+        failures, stopped = fetch_and_save(codes)
+    except KeyboardInterrupt:
+        return 130
+    print_failures(failures)
+    if stopped:
+        print(stopped)
+        return 2
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -7,7 +7,7 @@
     上げ方: 変更のたびに 0.1.xxx の xxx(3 桁)を 1 つ上げる(0.1.003 → 0.1.004)。メジャー・マイナーは本人が決めたときだけ上げる。README.md の更新履歴に 1 行足す。
 全体設定(settings.json)
     色の決まり(日本式・海外式)、銘柄比較のベンチマーク・相関の期間、データフォルダの場所、
-    スクリーニングのサムネイル一覧の列数など。
+    スクリーニングのサムネイル一覧の列数、会社指標の計算方法(その場計算・ネットの値)など。
     各プログラムは起動時に 1 回読む(開いている間にホームで変えても、起動し直すまで反映されない)。
 ロックファイル
     ToreCan.py の二重起動の防止(torecan.lock)と、データ更新の同時実行の防止(gather.lock)に使う。
@@ -27,7 +27,7 @@ import sys
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
-__version__ = "0.1.008"
+__version__ = "0.1.009"
 
 APP_DIR = Path(__file__).resolve().parent  # プログラムのフォルダ(保存ファイルの置き場所)
 SETTINGS_PATH = APP_DIR / "settings.json"
@@ -42,9 +42,12 @@ TEXT_GREEN = "#2e7d32"
 TEXT_RED = "#d32f2f"
 
 # 選べる値(fina_compare と同じ。ここで持つのは、このモジュールが他を import しないため)
-BENCHMARK_CODES = ("1306", "1321", "1591", "2516", "1343", "1577", "")  # "" は「なし」
+# ベンチマークは core_compare.BENCHMARKS のキーと「なし」("")。BENCHMARKS に足したらここにも足す
+BENCHMARK_CODES = ("1306", "1321", "1591", "2516", "1343", "1577", "U_GSPC", "U_IXIC", "")
 CORRELATION_PERIOD_NAMES = ("3か月", "6か月", "1年", "全期間")
 THUMBNAIL_COLUMN_CHOICES = (1, 2, 3)  # スクリーニングのサムネイル一覧の列数
+# 会社指標(PER・PBR など)の計算方法 -> 表示名(core_fundamentals.metrics)
+FUNDAMENTALS_SOURCES = {"local": "その場計算(保存した決算と株価)", "yahoo": "ネットの値(Yahoo)"}
 
 
 def app_title(name: str) -> str:
@@ -65,6 +68,7 @@ class Settings:
     draw_color: str = ""            # チャートで図形を描く色(全銘柄で 1 つ)。空なら gui_chart の最初の色
     help_tooltips: bool = True      # 投資用語にマウスを乗せたとき、説明の吹き出しを出すか(gui_help.py)
     thumbnail_columns: int = 2      # スクリーニングのサムネイル一覧の列数(1 - 3。fina_screening.py)
+    fundamentals_source: str = "local"  # 会社指標の計算方法("local" その場計算 / "yahoo" ネットの値。core_fundamentals.py)
 
 
 CHART_DEFAULT_KEYS = {  # chart_defaults の項目 -> 値の型
@@ -77,6 +81,7 @@ CHOICES = {
     "benchmark": BENCHMARK_CODES,
     "corr_period": CORRELATION_PERIOD_NAMES,
     "thumbnail_columns": THUMBNAIL_COLUMN_CHOICES,
+    "fundamentals_source": tuple(FUNDAMENTALS_SOURCES),
 }
 
 
@@ -259,6 +264,12 @@ def _self_test() -> None:
         assert load_settings(path).thumbnail_columns == 2
         path.write_text('{"thumbnail_columns": true}', encoding="utf-8")
         assert load_settings(path).thumbnail_columns == 2
+        path.write_text('{"benchmark": "U_IXIC"}', encoding="utf-8")  # 米国の指数も読み込める
+        assert load_settings(path).benchmark == "U_IXIC"
+        path.write_text('{"fundamentals_source": "yahoo"}', encoding="utf-8")
+        assert load_settings(path).fundamentals_source == "yahoo"
+        path.write_text('{"fundamentals_source": "web"}', encoding="utf-8")
+        assert load_settings(path).fundamentals_source == "local"
         assert market_colors(Settings()) == (GREEN, RED) and market_colors(Settings("japan")) == (RED, GREEN)
 
         lock = Path(directory) / "test.lock"

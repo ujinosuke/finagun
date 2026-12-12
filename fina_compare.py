@@ -6,12 +6,18 @@
 比較表
     行に銘柄、列に 銘柄 / コード / 市場 / 株価 / 時価総額 と、次のグループの列を出す
     (表示するグループは「表示する列」のチェックで選ぶ。「値動き」は最初は隠している)。
-        バリュエーション  EV/Rev / EV/EBITDA / PER(実績) / PER(予想) / PBR / PSR / 配当利回り(yfinance から取得)
-        財務              営業利益率 / ROE(yfinance から取得。直近 12 か月)
-                          / 自己資本比率(yfinance の直近の四半期の貸借対照表から、自己資本 ÷ 総資産)
+        バリュエーション  EV/Rev / EV/EBITDA / PER(実績) / 平均EPS PER(3年) / PER(予想) / PBR / PSR / 配当利回り
+        財務              営業利益率 / ROE / 自己資本比率
         騰落率            1か月 / 3か月 / 6か月 / 1年
         トレンド          52週高値比 / 52週安値比 / 移動平均(25・75・200 日)からの乖離率
         値動き            RSI(14) / ボラティリティ(20・60 日、年率) / ATR(14)% / β(1年) / 売買代金(20 日平均)
+    バリュエーション・財務・時価総額は、会社指標のストア(core_fundamentals.py の fundamentals_database)の材料と、
+    保存済みの日足の最新の終値から計算する(株価の列も日足の終値)。時価総額 = 株価 × 発行済株式数。
+    計算方法は「その場計算」(直近の年次決算から)と「ネットの値」(取得したときの Yahoo の値)を切り替えられる
+    (settings.json の fundamentals_source)。平均EPS PER・自己資本比率は Yahoo にないので、どちらでもその場計算。
+    予想 PER は材料を持てないので、どちらでも Yahoo の値。
+    銀行・保険・証券・REIT は EV/Rev・EV/EBITDA を「—」にする(core_fundamentals.ev_applicable)。
+    ストアにない銘柄・取得から 30 日より古い銘柄は、裏で yfinance から取得して保存し、取れたら表示を直す。
     騰落率から右の列(テクニカル)は、stock_database フォルダの保存済み日足から計算する(外部からは取得しない)。
     価格は終値だけを使う。例外は 52 週高値・安値(日中の高値・安値)と ATR(高値・安値・終値)。
     表の最後の 4 行は、指標の列ごとの High(最大)・Average(平均)・Median(中央値)・Low(最小)。
@@ -25,13 +31,13 @@
     ベンチマーク(TOPIX 連動の 1306 などの ETF)を先頭の行に出し、右端に各銘柄のベータを出す。
     ベンチマークを「なし」にすると、ベンチマークの行とベータ(比較表の β の列も)を出さない。
 業績推移
-    yfinance の年次の財務諸表から、売上高・営業利益・純利益(financials_cache.json に 30 日キャッシュ)。
+    会社指標のストアの年次決算(正規化層)から、売上高・営業利益・純利益。
     決算月が違う銘柄をそろえるため、西暦年ではなく「何期前か」で並べる。
     グラフ: 各銘柄の実額(億円)の棒グラフ(期ごとに銘柄を並べる)。折れ線: 一番古い期を 100 にした指数の折れ線。
     数値表: 実額 / 前期比 / 営業利益率。
 
 米国株・米国指数(U_AAPL・U_GSPC など。core_markets.py)も同じグループに入れて比べられる。
-株価は米国株は $、指数はポイントで出す。米国のバリュエーション・財務・業績は取得しない(「—」)。
+株価は米国株は $、指数はポイントで出す。米国のバリュエーション・財務・業績は今は出さない(「—」)。
 売買代金は円の列なので、米国の銘柄は「—」(円換算はしない)。騰落率・トレンド・値動き・相関は
 通貨によらない比率なので、そのまま比べられる(ベンチマークに ^GSPC・^IXIC も選べる)。
 
@@ -65,8 +71,9 @@
                 タブ区切りなので、表計算ソフトにそのまま貼り付けられる
     Excel 出力  「Excel 出力」ボタン。画面で隠している列も含め、取れている情報をすべて出す
                 (比較表・相関(4 期間)・ベータ・業績・情報 の 5 つのシート)
-    更新        「更新」ボタンで、指標を取り直し、保存済みの日足を読み直す(業績は 30 日ごとに自動で取り直す。
-                業績推移の「業績を取り直す」ボタンですぐ取り直せる)
+    更新        「更新」ボタンで、会社指標のストアと保存済みの日足を読み直す(ストアにない・30 日より古い・
+                取得に失敗した銘柄は取り直す。業績推移の「業績を取り直す」ボタンで、全銘柄をすぐ取り直せる)
+    計算方法    比較表の「その場計算 / ネットの値」で切り替える(全体設定に保存し、次の起動でも同じ)
     チャート    比較表の行をダブルクリック(または選んで Enter)で、その銘柄のチャート(gui_chart.py)を
                 別のウィンドウで開く。相関のマスをダブルクリックすると、2 銘柄のチャートを開く。
                 チャートに描いた図形は保存しない
@@ -80,14 +87,12 @@ import statistics
 import sys
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
@@ -96,11 +101,17 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from gui_theme import TEXT, apply_theme
-from core_settings import app_title, load_settings, profit_colors, settings_exist, update_settings
+from core_settings import (
+    FUNDAMENTALS_SOURCES, app_title, load_settings, profit_colors, settings_exist, update_settings,
+)
 from core_compare import (
-    BENCHMARK_CHOICES, BENCHMARKS, CORRELATION_PERIODS, ITEMS, NO_BENCHMARK, Correlation, Financials,
-    FinancialsCache, TechMetrics, aligned_years, benchmark_label, beta, cagr, correlation_matrix, drop_glitches,
-    fetch_financials, growth, indexed, technical_metrics,
+    BENCHMARK_CHOICES, BENCHMARKS, CORRELATION_PERIODS, ITEMS, NO_BENCHMARK, US_NOT_SUPPORTED, Correlation,
+    Financials, TechMetrics, aligned_years, benchmark_label, beta, cagr, correlation_matrix, drop_glitches,
+    financials_from, growth, indexed, technical_metrics,
+)
+from core_fundamentals import (
+    Fundamentals, Metrics, RateLimited, ev_applicable, fetch_fundamentals, load_fundamentals, metrics,
+    save_fundamentals,
 )
 from core_asset_value import HoldingInfo, asset_mtime, load_holdings
 from core_gather import BASE_DIR, csv_path_for, load_saved, resolve_code
@@ -121,7 +132,8 @@ COMPARE_PATH = BASE_DIR / "compare.json"
 # 4: 列のグループに「財務」を追加(前の版から移すときは表示する)
 # 3: グループは watchlist.json に持つ(2 は groups、1 は codes だけを compare.json に持っていた)
 FORMAT_VERSION = 4
-WORKERS = 4          # 指標・業績を同時に取得する銘柄数
+WORKERS = 2          # ストアにない銘柄の会社指標を、同時に取得する銘柄数(Yahoo への負荷を考えて控えめに)
+FUND_REFRESH_DAYS = 30  # 会社指標のストアが、取得からこの日数より古い銘柄は、開いたときに裏で取り直す
 POLL_INTERVAL = 100  # 取得結果を画面に反映する間隔(ミリ秒)
 MISSING = "—"        # 値がないときの表示
 MAX_YEARS = 5        # 業績で並べる期の数の上限
@@ -136,6 +148,7 @@ COLUMNS = {
     "ev_rev": ("EV/Rev", 84, "e"),
     "ev_ebitda": ("EV/EBITDA", 92, "e"),
     "per": ("PER(実績)", 84, "e"),
+    "per_avg3": ("平均EPS PER(3年)", 124, "e"),
     "forward_per": ("PER(予想)", 84, "e"),
     "pbr": ("PBR", 70, "e"),
     "psr": ("PSR", 84, "e"),
@@ -160,33 +173,27 @@ COLUMNS = {
     "turnover20": ("売買代金(百万円)", 120, "e"),
 }
 BASE_COLUMNS = ["name", "code", "market", "price", "market_cap"]  # 常に表示する列
-# 集計しない値の列(列の名前 -> yfinance の info の項目名)
-FIELDS = {
-    "price": "currentPrice",
-    "market_cap": "marketCap",
-}
-# 指標の列(列の名前 -> yfinance の info の項目名)。集計の 4 行を出し、一番高い値を赤くする
+# 集計しない値の列(株価は日足の最新の終値、時価総額は 株価 × 発行済株式数)
+FIELDS = ["price", "market_cap"]
+# 指標の列(列の名前 -> core_fundamentals.metrics の項目)。集計の 4 行を出し、一番高い値を赤くする
 METRICS = {
-    "ev_rev": "enterpriseToRevenue",
-    "ev_ebitda": "enterpriseToEbitda",
-    "per": "trailingPE",
-    "forward_per": "forwardPE",
-    "pbr": "priceToBook",
-    "psr": "priceToSalesTrailing12Months",
-    "dividend_yield": "dividendYield",  # yfinance 1.x では % の値(2.92 なら 2.92%)
+    "ev_rev": "ev_sales",
+    "ev_ebitda": "ev_ebitda",
+    "per": "per",
+    "per_avg3": "per_avg3",
+    "forward_per": "forward_per",
+    "pbr": "pbr",
+    "psr": "psr",
+    "dividend_yield": "dividend_yield",  # %(2.92 なら 2.92%)
 }
+EV_COLUMNS = ("ev_rev", "ev_ebitda")  # 銀行・保険・証券・REIT では出さない列
 # 財務の列。集計の 4 行はマイナスも含めて出す。赤い文字は付けない
 # (どれも高いほど良いとされるので、「一番高い = 割高」の赤は合わない)
 # 並びは一般的な 収益性(営業利益率・ROE) → 安全性(自己資本比率)。COLUMNS の並びと同じにする
 FINANCE_COLUMNS = ["operating_margin", "roe", "equity_ratio"]
-# 財務の列のうち info から取る列(列の名前 -> info の項目名)。info は割合(0.0746)なので % に直す。
-# 自己資本比率は info にないので、貸借対照表から計算する(equity_ratio)
-FINANCE_INFO = {
-    "operating_margin": "operatingMargins",  # 営業利益率(直近 12 か月)
-    "roe": "returnOnEquity",                 # ROE(直近 12 か月の純利益 ÷ 自己資本)
-}
-# yfinance から取得して、集計の 4 行を出す列(バリュエーション + 財務)
+# 会社指標のストアから計算して、集計の 4 行を出す列(バリュエーション + 財務)。財務の列の名前は metrics の項目と同じ
 QUOTE_METRICS = [*METRICS, *FINANCE_COLUMNS]
+METRIC_KEYS = {**METRICS, **{c: c for c in FINANCE_COLUMNS}, "market_cap": "market_cap"}  # 列 -> metrics の項目
 # テクニカルの列(保存済みの日足から計算する)。集計の 4 行はマイナスも含めて出す。赤い文字は付けない
 TECH_COLUMNS = list(COLUMNS)[len(BASE_COLUMNS) + len(QUOTE_METRICS):]
 # 保有の列(保有資産のグループのときだけ出す)。列の名前 -> (見出し、幅、文字の寄せ方)
@@ -208,7 +215,7 @@ COLUMN_GROUPS = {
 DEFAULT_GROUPS = ["valuation", "finance", "returns", "trend", "holding"]  # 「値動き」は最初は隠す
 # 列 -> 用語の説明のキー(core_glossary.py。見出しにマウスを乗せると説明が出る)
 COLUMN_TERMS = {
-    "market_cap": "market_cap", "ev_rev": "ev_rev", "ev_ebitda": "ev_ebitda", "per": "per",
+    "market_cap": "market_cap", "ev_rev": "ev_rev", "ev_ebitda": "ev_ebitda", "per": "per", "per_avg3": "per_avg3",
     "forward_per": "forward_per", "pbr": "pbr", "psr": "psr", "dividend_yield": "dividend_yield",
     "equity_ratio": "equity_ratio", "operating_margin": "operating_margin_ttm", "roe": "roe",
     "ret_1m": "returns", "ret_3m": "returns", "ret_6m": "returns", "ret_1y": "returns",
@@ -270,6 +277,7 @@ EXCEL_FORMATS = {
     "ev_rev": ("#,##0.00", 10),
     "ev_ebitda": ("#,##0.00", 12),
     "per": ("#,##0.00", 11),
+    "per_avg3": ("#,##0.00", 13),
     "forward_per": ("#,##0.00", 11),
     "pbr": ("#,##0.00", 9),
     "psr": ("#,##0.00", 10),
@@ -308,81 +316,21 @@ def excel_value(column: str, value: float | None):
     return value
 
 
-@dataclass(frozen=True)
-class Quote:
-    """1 銘柄の株価と指標。values は 列の名前 -> 値 で、値がない項目は None。"""
-    values: dict[str, float | None] | None = None
-    long_name: str = ""   # Yahoo の銘柄名(銘柄一覧にない銘柄の表示に使う)
-    error: str = ""       # 取得に失敗したときの理由
+def fetch_store(code: str) -> tuple[Fundamentals | None, str]:
+    """yfinance から 1 銘柄の会社指標の材料を取得して、ストアに保存する(取得用のスレッドで動く)。
 
-
-def to_number(value) -> float | None:
-    """info の値を数値に直す。数値でない・無限大・NaN は None。"""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-# 自己資本比率の計算に使う貸借対照表の行(上から順に、値のある行を使う)
-EQUITY_ROWS = ["Stockholders Equity", "Common Stock Equity"]  # 自己資本(親会社の株主の持ち分)
-ASSETS_ROW = "Total Assets"                                   # 総資産
-
-
-def equity_ratio(ticker) -> float | None:
-    """自己資本比率(%) = 自己資本 ÷ 総資産。直近の四半期の貸借対照表、なければ年次を使う。取れなければ None。"""
-    for attribute in ("quarterly_balance_sheet", "balance_sheet"):
-        try:
-            sheet = getattr(ticker, attribute)
-        except Exception:  # noqa: BLE001  取れなくても、ほかの指標は出す
-            continue
-        if sheet is None or sheet.empty or ASSETS_ROW not in sheet.index:
-            continue
-        for end in sorted(sheet.columns, reverse=True):  # 新しい期から
-            equity = next((v for row in EQUITY_ROWS if row in sheet.index
-                           and (v := to_number(sheet.at[row, end])) is not None), None)
-            assets = to_number(sheet.at[ASSETS_ROW, end])
-            if equity is not None and assets is not None and assets > 0:
-                return equity / assets * 100
-    return None
-
-
-def fetch_quote(code: str) -> Quote:
-    """yfinance から 1 銘柄の株価と指標を取得する(取得用のスレッドで動く)。
-
-    米国株・米国指数は、バリュエーション・財務を今は取得しない(「—」)。株価だけ保存済みの日足の終値から出す。
+    (材料, 失敗の理由) を返す。アクセス制限で取れなかったときは保存せず、前に保存した材料を返す。
     """
-    if market_of(code) is not JP:  # 米国株・米国指数・金利・FX・コモディティ・暗号通貨
-        try:
-            daily = load_saved(csv_path_for(code))
-        except (OSError, ValueError):
-            daily = None
-        close = daily["Close"].dropna() if daily is not None else []
-        if len(close) == 0:
-            return Quote(error="株価データがありません")
-        return Quote(values={"price": float(close.iloc[-1])})
-    ticker = yf.Ticker(f"{code}.T")
+    previous = load_fundamentals(code)
     try:
-        info = ticker.info
-    except Exception as e:  # noqa: BLE001  通信の失敗など。画面に出すだけにする
-        return Quote(error=f"{type(e).__name__}: {e}")
-    if not info:
-        return Quote(error="Yahoo にデータがありません")
-    values = {column: to_number(info.get(key)) for column, key in (FIELDS | METRICS).items()}
-    if values["price"] is None:
-        values["price"] = to_number(info.get("regularMarketPrice"))
-    if all(v is None for v in values.values()):
-        # 存在しないコードでも、info は空にならず中身のない値が返る
-        return Quote(error="Yahoo にデータがありません")
-    for column, key in FINANCE_INFO.items():
-        ratio = to_number(info.get(key))
-        values[column] = None if ratio is None else ratio * 100
-    values["equity_ratio"] = equity_ratio(ticker)
-    return Quote(
-        values=values,
-        long_name=info.get("longName") or info.get("shortName") or "",
-    )
+        fundamentals = fetch_fundamentals(code, previous)
+    except RateLimited as e:
+        return previous, f"Yahoo のアクセス制限で取得できません({e})。時間をおいて「更新」で取り直せます"
+    try:
+        save_fundamentals(fundamentals)
+    except OSError as e:
+        return fundamentals, f"ストアに保存できません: {e}"
+    return fundamentals, fundamentals.error
 
 
 def format_value(column: str, value: float | None) -> str:
@@ -558,15 +506,16 @@ class CompareApp(ttk.Frame):
         self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有資産(資産管理の保有から)
         self.holding_codes: list[str] = list(self.holdings)
         self.asset_mtime = asset_mtime()
-        self.quotes: dict[str, Quote] = {}       # 取得済みの銘柄だけが入る
-        self.pending: set[str] = set()           # 指標を取得中の銘柄
+        self.source = load_settings().fundamentals_source  # 会社指標の計算方法("local"・"yahoo")
+        self.funds: dict[str, Fundamentals | None] = {}  # 会社指標のストアから読んだ材料(ストアになければ None)
+        self.fund_errors: dict[str, str] = {}    # 裏で取得したときの失敗の理由(アクセス制限など)
+        self.pending: set[str] = set()           # 会社指標を取得中の銘柄
+        self.metric_cache: dict[str, tuple[Metrics, Metrics]] = {}  # 銘柄 -> (その場計算, 選んでいる計算方法)
         self.techs: dict[str, TechMetrics] = {}  # テクニカル指標
         self.dailies: dict[str, object] = {}     # 銘柄コード -> 異常値を除いた日足(なければ None)
         self.glitches: dict[str, list[str]] = {}  # 銘柄コード -> 異常値として除いた日
-        self.financials = FinancialsCache()
-        self.financials.load()
-        self.fin_pending: set[str] = set()       # 業績を取得中の銘柄
-        self.export_waiting = False              # 業績の取得が終わったら Excel 出力に進む
+        self.financials: dict[str, Financials | None] = {}  # 業績推移(会社指標のストアの年次決算から作る)
+        self.export_waiting = False              # 会社指標の取得が終わったら Excel 出力に進む
         self.queue = queue.Queue()               # 取得用のスレッドから画面への受け渡し
         self.pool = ThreadPoolExecutor(max_workers=WORKERS)
         self.chart_windows: dict[str, tk.Toplevel] = {}  # 銘柄コード -> 開いているチャートのウィンドウ
@@ -588,7 +537,7 @@ class CompareApp(ttk.Frame):
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: self._on_view_changed())
 
         self.compute_tech(self.codes)
-        self.fetch(self.codes)
+        self.load_funds(self.codes)
         self._refresh_groups()
         # 資産管理で取引を入れたら、戻ってきたときに保有資産を作り直す。
         # ウォッチリストでグループや銘柄を変えたら、戻ってきたときに読み直す
@@ -667,7 +616,7 @@ class CompareApp(ttk.Frame):
         self.table.sort_column, self.table.sort_reverse = None, False
         missing = [c for c in self.codes if c not in self.techs]
         self.compute_tech(missing)
-        self.fetch([c for c in self.codes if c not in self.quotes])
+        self.load_funds([c for c in self.codes if c not in self.funds])
         self._refresh_groups()
         self.save()
         self.refresh()
@@ -748,7 +697,7 @@ class CompareApp(ttk.Frame):
             self.table.sort_column, self.table.sort_reverse = None, False
             self.save()
         self.compute_tech([c for c in self.codes if c not in self.techs])
-        self.fetch([c for c in self.codes if c not in self.quotes])
+        self.load_funds([c for c in self.codes if c not in self.funds])
         self._refresh_groups()
         self.refresh()
 
@@ -762,7 +711,7 @@ class CompareApp(ttk.Frame):
         self.holding_codes[:] = list(self.holdings)
         if self.is_holdings:
             self.compute_tech([c for c in self.codes if c not in self.techs])
-            self.fetch([c for c in self.codes if c not in self.quotes])
+            self.load_funds([c for c in self.codes if c not in self.funds])
             self._refresh_groups()
             self.refresh()
 
@@ -795,10 +744,7 @@ class CompareApp(ttk.Frame):
 
     def stock_name(self, code: str) -> str:
         name = self.listed["銘柄名"].get(code)
-        if isinstance(name, str):
-            return name
-        quote = self.quotes.get(code)
-        return quote.long_name if quote else ""
+        return name if isinstance(name, str) else ""
 
     def stock_market(self, code: str) -> str:
         market = self.listed["市場・商品区分"].get(code)
@@ -813,7 +759,7 @@ class CompareApp(ttk.Frame):
             if not self._apply(add_codes, self.group["name"], [code]):
                 return
             self.compute_tech([code])
-            self.fetch([code])
+            self.load_funds([code])
             self.refresh()
         self.table.select(code)
 
@@ -921,72 +867,125 @@ class CompareApp(ttk.Frame):
         if column in TECH_COLUMNS:
             tech = self.techs.get(code)
             return tech.values.get(column) if tech and not tech.error else None
-        quote = self.quotes.get(code)
-        if quote is None or quote.error:
+        if column == "price":
+            close = self.close(code)
+            return float(close.iloc[-1]) if close is not None else None
+        if column in EV_COLUMNS and not self.ev_applicable(code):
+            return None  # 銀行・保険・証券・REIT は EV の考え方が合わない
+        pair = self.metrics_of(code)
+        if pair is None:
             return None
-        return quote.values.get(column)
+        local, chosen = pair
+        # 時価総額は、計算方法によらず 株価(日足の終値) × 発行済株式数
+        return (local if column == "market_cap" else chosen).values.get(METRIC_KEYS[column])
+
+    def ev_applicable(self, code: str) -> bool:
+        """EV 系の列を出す業種か(銘柄一覧の 33 業種区分・市場・商品区分で判定)。"""
+        listed = self.listed
+        sector = listed["33業種区分"].get(code) if "33業種区分" in listed else None
+        return ev_applicable(sector, listed["市場・商品区分"].get(code))
+
+    def metrics_of(self, code: str) -> tuple[Metrics, Metrics] | None:
+        """会社指標の (その場計算, 選んでいる計算方法) の結果。東証以外・ストアにない銘柄は None。"""
+        if market_of(code) is not JP:
+            return None
+        if code not in self.metric_cache:
+            fundamentals = self.funds.get(code)
+            if fundamentals is None or not fundamentals.annual:
+                return None
+            tech = self.techs.get(code)
+            price = self.value(code, "price")
+            date = tech.base_date if tech and not tech.error else ""
+            local = metrics(fundamentals, price, "local", date)
+            chosen = local if self.source == "local" else metrics(fundamentals, price, self.source, date)
+            self.metric_cache[code] = (local, chosen)
+        return self.metric_cache[code]
+
+    def fund_state(self, code: str) -> str:
+        """会社指標の列に出す状態(取得中・取得失敗)。値を出せる銘柄・東証以外は ""。"""
+        if market_of(code) is not JP:
+            return ""
+        fundamentals = self.funds.get(code)
+        if fundamentals is not None and fundamentals.annual:
+            return ""
+        return "取得中…" if code in self.pending else "取得失敗"
+
+    def fund_error(self, code: str) -> str:
+        """会社指標の取得の失敗の理由(なければ "")。"""
+        fundamentals = self.funds.get(code)
+        return self.fund_errors.get(code) or (fundamentals.error if fundamentals is not None else "")
+
+    def set_source(self, source: str) -> None:
+        """会社指標の計算方法を変える(全体設定に保存する)。"""
+        self.source = source
+        self.save_global(fundamentals_source=source)
+        self.metric_cache.clear()
+        self.refresh()
 
     def reload(self) -> None:
-        """指標を取り直し、保存済みの日足を読み直す。"""
+        """会社指標のストアと保存済みの日足を読み直す(古い・失敗した銘柄は取り直す)。"""
         self.dailies.clear()
         self.glitches.clear()
         self.compute_tech(self.codes)
-        self.fetch(self.codes)
+        self.load_funds(self.codes, retry_failed=True)
         self.refresh()
 
     # ---- 取得(指標・業績) ----
 
-    def fetch(self, codes: list[str]) -> None:
-        """銘柄の指標を、取得用のスレッドで取得する(取得中の銘柄は除く)。"""
+    def load_funds(self, codes: list[str], retry_failed: bool = False) -> None:
+        """会社指標のストアから読む。ストアにない・FUND_REFRESH_DAYS 日より古い銘柄は、裏で取得する。
+
+        retry_failed なら、取得に失敗した銘柄も取り直す(「更新」のとき)。
+        """
+        limit = (datetime.now() - timedelta(days=FUND_REFRESH_DAYS)).isoformat(timespec="seconds")
+        stale = []
         for code in codes:
-            if code in self.pending:
+            self.metric_cache.pop(code, None)
+            if market_of(code) is not JP:  # 東証以外は今は出さない
+                self.funds[code] = None
+                self.financials[code] = Financials(code, [], market_of(code).currency, "", US_NOT_SUPPORTED)
+                continue
+            fundamentals = load_fundamentals(code)
+            self.funds[code] = fundamentals
+            self.financials[code] = financials_from(fundamentals)
+            if fundamentals is None or fundamentals.fetched_at < limit or (retry_failed and self.fund_error(code)):
+                stale.append(code)
+        self.fetch(stale)
+
+    def fetch(self, codes: list[str]) -> None:
+        """会社指標を、取得用のスレッドで yfinance から取得して保存する(取得中・東証以外の銘柄は除く)。"""
+        for code in codes:
+            if code in self.pending or market_of(code) is not JP:
                 continue
             self.pending.add(code)
-            future = self.pool.submit(fetch_quote, code)
+            future = self.pool.submit(fetch_store, code)
             # 閉じるときに取り消した取得は、結果を返さない
-            future.add_done_callback(lambda f, c=code: f.cancelled() or self.queue.put(("quote", c, f.result())))
+            future.add_done_callback(lambda f, c=code: f.cancelled() or self.queue.put(("fund", c, f.result())))
         self.refresh_status()
 
-    def fetch_financials(self, codes: list[str]) -> None:
-        """銘柄の業績を、取得用のスレッドで取得する(取得中の銘柄は除く)。"""
-        for code in codes:
-            if code in self.fin_pending:
-                continue
-            self.fin_pending.add(code)
-            future = self.pool.submit(fetch_financials, code)
-            future.add_done_callback(lambda f, c=code: f.cancelled() or self.queue.put(("financials", c, f.result())))
-        self.refresh_status()
-
-    def ensure_financials(self, force: bool = False) -> None:
-        """業績のキャッシュが古い銘柄(force なら全銘柄)を取得する。"""
-        codes = list(self.codes) if force else self.financials.stale_codes(self.codes)
-        self.fetch_financials(codes)
+    def refetch_all(self) -> None:
+        """選んでいるグループの全銘柄の会社指標を、すぐ取り直す(業績推移の「業績を取り直す」)。"""
+        self.fetch(list(self.codes))
+        self.refresh()
 
     def _poll(self):
         """取得用のスレッドから届いた結果を反映する。"""
-        changed = financials_done = False
+        changed = False
         while True:
             try:
-                kind, code, result = self.queue.get_nowait()
+                _kind, code, (fundamentals, error) = self.queue.get_nowait()
             except queue.Empty:
                 break
-            if kind == "quote":
-                self.pending.discard(code)
-                self.quotes[code] = result  # 他のグループでも使うので、今のグループにない銘柄も覚えておく
-                changed = True
-            else:
-                self.fin_pending.discard(code)
-                self.financials.items[code] = result
-                financials_done = not self.fin_pending
-                changed = True
-        if financials_done:
-            try:
-                self.financials.save()
-            except OSError as e:
-                self.status_var.set(f"{self.financials.path.name} に保存できません: {e}")
+            self.pending.discard(code)
+            # 他のグループでも使うので、今のグループにない銘柄も覚えておく
+            self.funds[code] = fundamentals
+            self.financials[code] = financials_from(fundamentals)
+            self.fund_errors[code] = error
+            self.metric_cache.pop(code, None)
+            changed = True
         if changed:
             self.refresh()
-        if financials_done and self.export_waiting:
+        if changed and not self.pending and self.export_waiting:
             self.export_waiting = False
             self.export_excel()
         self.after(POLL_INTERVAL, self._poll)
@@ -1025,14 +1024,12 @@ class CompareApp(ttk.Frame):
         if dates:
             text += f"   株価データ: {max(dates)} の終値"
         if self.pending:
-            text += f"(指標を取得中: 残り {len(self.pending)} 銘柄)"
-        if self.fin_pending:
-            text += f"(業績を取得中: 残り {len(self.fin_pending)} 銘柄)"
+            text += f"(会社指標を取得中: 残り {len(self.pending)} 銘柄)"
         lines.append(text)
-        failed = [c for c in self.codes if (q := self.quotes.get(c)) and q.error]
+        failed = [c for c in self.codes if market_of(c) is JP and self.fund_error(c)]
         if failed:
-            reasons = "、".join(f"{c}: {self.quotes[c].error}" for c in failed[:3])
-            lines.append(f"指標の取得に失敗した銘柄があります({reasons}{' ほか' if len(failed) > 3 else ''})。"
+            reasons = "、".join(f"{c}: {self.fund_error(c)}" for c in failed[:3])
+            lines.append(f"会社指標の取得に失敗した銘柄があります({reasons}{' ほか' if len(failed) > 3 else ''})。"
                          "「更新」で取り直せます")
         no_data = [c for c in self.codes if (t := self.techs.get(c)) and t.error]
         if no_data:
@@ -1089,15 +1086,9 @@ class CompareApp(ttk.Frame):
         if not self.codes:
             self.status_var.set("出力する銘柄がありません。")
             return
-        missing = [c for c in self.codes if self.financials.get(c) is None]
-        if missing or self.fin_pending:
-            self.fetch_financials(missing)
+        if self.pending:  # ストアになかった銘柄の取得が終わってから出す
             self.export_waiting = True
-            self.status_var.set(f"出力の準備中…(業績を取得しています: 残り {len(self.fin_pending)} 銘柄)")
-            return
-        if self.pending and not messagebox.askyesno(
-            APP_NAME, f"まだ指標を取得中の銘柄が {len(self.pending)} 銘柄あります。このまま出力しますか?", parent=self,
-        ):
+            self.status_var.set(f"出力の準備中…(会社指標を取得しています: 残り {len(self.pending)} 銘柄)")
             return
         now = datetime.now()
         path = filedialog.asksaveasfilename(
@@ -1154,6 +1145,16 @@ class TableView(ttk.Frame):
             check.pack(side="left", padx=(6, 0))
             self.group_vars[name] = var
             self.group_checks[name] = check
+        # 会社指標の計算方法(その場計算・ネットの値)。全体設定の fundamentals_source に保存する
+        self.source_note = tk.StringVar()
+        ttk.Label(bar, textvariable=self.source_note, foreground=TEXT_SECONDARY).pack(side="right", padx=(6, 2))
+        self.source_var = tk.StringVar(value=app.source)
+        for value, text in reversed(list({"local": "その場計算", "yahoo": "ネットの値"}.items())):
+            radio = ttk.Radiobutton(bar, text=text, value=value, variable=self.source_var,
+                                    command=lambda: app.set_source(self.source_var.get()))
+            radio.pack(side="right", padx=(6, 0))
+            attach_help(radio, "fundamentals_source")
+        ttk.Label(bar, text="会社指標:").pack(side="right", padx=(12, 0))
 
         frame = ttk.Frame(self)
         frame.pack(side="top", fill="both", expand=True)
@@ -1232,16 +1233,14 @@ class TableView(ttk.Frame):
     # ---- 表 ----
 
     def _row(self, code: str) -> tuple[str, ...]:
-        quote = self.app.quotes.get(code)
-        columns = (*FIELDS, *QUOTE_METRICS)
-        if quote is None:
-            numbers = ["取得中…"] + [""] * (len(columns) - 1)
-        elif quote.error:
-            numbers = ["取得失敗"] + [""] * (len(columns) - 1)
+        # 株価は通貨で表示を変える(東証は円、米国株は $、指数はポイント)
+        price = self.app.value(code, "price")
+        numbers = [format_price(code, price) if price is not None else MISSING]
+        state = self.app.fund_state(code)
+        if state:  # 会社指標がまだない(取得中・取得失敗)
+            numbers += [state] + [""] * len(QUOTE_METRICS)
         else:
-            # 株価は通貨で表示を変える(東証は円、米国株は $、指数はポイント)
-            numbers = [format_price(code, v) if c == "price" and (v := self.app.value(code, c)) is not None
-                       else format_value(c, self.app.value(code, c)) for c in columns]
+            numbers += [format_value(c, self.app.value(code, c)) for c in ("market_cap", *QUOTE_METRICS)]
         tech = [format_value(c, self.app.value(code, c)) for c in TECH_COLUMNS]
         holding = [format_value(c, self.app.value(code, c)) for c in HOLDING_COLUMNS]
         return (self.app.stock_name(code), display_code(code), self.app.stock_market(code), *numbers, *tech, *holding)
@@ -1286,14 +1285,26 @@ class TableView(ttk.Frame):
         selected = [iid for iid in self.tree.selection() if iid in self.app.codes]
         self.tree.delete(*self.tree.get_children())
         for code in self.sorted_codes():
-            quote = self.app.quotes.get(code)
-            tags = ["error"] if quote and quote.error else []
+            tags = ["error"] if self.app.fund_state(code) == "取得失敗" else []
             self.tree.insert("", "end", iid=code, values=self._row(code), tags=tags)
         for label, values in self.summary_rows().items():
             self.tree.insert("", "end", iid=SUMMARY_PREFIX + label, values=values, tags=["summary"])
         if selected:
             self.tree.selection_set(selected)
         self._schedule_highlights()
+        self.source_var.set(self.app.source)
+        self.source_note.set(self.source_text())
+
+    def source_text(self) -> str:
+        """計算方法の横に出す、値の時点の説明。"""
+        app = self.app
+        if app.source == "local":
+            return "直近の年次決算と、日足の終値から計算"
+        fetched = sorted(m.as_of[:10] for c in app.codes if (pair := app.metrics_of(c)) and (m := pair[1]).as_of)
+        if not fetched:
+            return "Yahoo の値"
+        span = fetched[0] if fetched[0] == fetched[-1] else f"{fetched[0]}〜{fetched[-1]}"
+        return f"Yahoo の値({span} 取得)"
 
     def select(self, code: str) -> None:
         if self.tree.exists(code):
@@ -1523,7 +1534,7 @@ class FinancialsView(ttk.Frame):
         self.table_box.bind("<<ComboboxSelected>>", lambda e: self._on_change())
         attach_help(self.table_box, lambda: {"growth": "yoy", "margin": "operating_margin"}.get(
             self.table_names.get(self.table_var.get(), "")))
-        ttk.Button(bar, text="業績を取り直す", command=lambda: app.ensure_financials(force=True)).pack(side="right")
+        ttk.Button(bar, text="業績を取り直す", command=app.refetch_all).pack(side="right")
 
         self.note_var = tk.StringVar()
         ttk.Label(self, textvariable=self.note_var, foreground=TEXT_SECONDARY, justify="left", wraplength=1200).pack(
@@ -1540,7 +1551,6 @@ class FinancialsView(ttk.Frame):
         self.canvas.mpl_connect("motion_notify_event", self._on_hover)
 
     def show(self) -> None:
-        self.app.ensure_financials()
         is_table = self.mode_var.get() == "table"
         for widget in (self.table_label, self.table_box):
             widget.pack_forget()
@@ -1576,15 +1586,15 @@ class FinancialsView(ttk.Frame):
     def _status_notes(self) -> list[str]:
         notes = []
         app = self.app
-        if app.fin_pending:
-            notes.append(f"業績を取得中… 残り {len(app.fin_pending)} 銘柄")
+        if app.pending:
+            notes.append(f"業績を取得中… 残り {len(app.pending)} 銘柄")
         failed = [f"{c}({f.error})" for c in app.codes if (f := app.financials.get(c)) and f.error]
         if failed:
             notes.append("業績を取得できなかった銘柄: " + "、".join(failed[:4]))
         foreign = [f"{c}({f.currency})" for c in app.codes if (f := app.financials.get(c)) and f.currency != "JPY"]
         if foreign:
             notes.append("円以外の通貨で決算している銘柄(金額はその通貨): " + "、".join(foreign))
-        fetched = [f.fetched_at for c in app.codes if (f := app.financials.get(c))]
+        fetched = [f.fetched_at for c in app.codes if (f := app.financials.get(c)) and f.fetched_at]
         if fetched:
             notes.append(f"業績の取得: {min(fetched).replace('T', ' ')[:16]}(30 日ごとに取り直します)")
         notes.append("会計基準(日本基準・IFRS)で利益の出方が違うため、金額より推移と成長率で比べてください。")
@@ -1679,7 +1689,7 @@ class FinancialsView(ttk.Frame):
         if series:
             ax.margins(y=0.12)  # 棒の上の数値が枠からはみ出さないよう、上下に余白を取る
             self._legend(ax)
-        elif not self.app.fin_pending:
+        elif not self.app.pending:
             ax.text(0.5, 0.5, "表示できる業績がありません", transform=ax.transAxes, ha="center", va="center",
                     color=TEXT_SECONDARY)
         self.canvas.draw_idle()
@@ -1722,7 +1732,7 @@ class FinancialsView(ttk.Frame):
                     if last is not None:
                         ax.annotate(f" {name[:12]}", (last, ys[last]), fontsize=9, color=TEXT_SECONDARY,
                                     va="center")
-        elif not self.app.fin_pending:
+        elif not self.app.pending:
             ax.text(0.5, 0.5, "表示できる業績がありません", transform=ax.transAxes, ha="center", va="center",
                     color=TEXT_SECONDARY)
         self.canvas.draw_idle()
@@ -1780,7 +1790,7 @@ class FinancialsView(ttk.Frame):
                 display += [MISSING if m is None else f"{m:.1f}%" for m in margins]
                 keys += margins
             if financials is None:
-                display[3:] = ["取得中…" if code in self.app.fin_pending else MISSING] * (len(display) - 3)
+                display[3:] = ["取得中…" if code in self.app.pending else MISSING] * (len(display) - 3)
             rows.append((code, tuple(display), tuple(keys), ()))
         self.table.set_rows(rows)
         title = {"amount": f"{ITEMS[item]}の実額", "growth": f"{ITEMS[item]}の前期比",
@@ -1944,14 +1954,14 @@ class ExcelWriter:
         colors = {(code, column): color.lstrip("#").upper() for code, column, color in app.table.colored_cells()}
         row = 2
         for code in app.table.sorted_codes():  # 画面の並び順
-            quote = app.quotes.get(code)
+            state = app.fund_state(code)
             tech = app.techs.get(code)
             texts = {"name": app.stock_name(code), "code": display_code(code), "market": app.stock_market(code)}
             for i, column in enumerate(columns, start=1):
                 if column in texts:
                     value = texts[column]
-                elif column not in TECH_COLUMNS and (quote is None or quote.error):
-                    value = ("取得中" if quote is None else "取得失敗") if column == "price" else None
+                elif column == "market_cap" and state:  # 会社指標がない(取得失敗など)
+                    value = state.rstrip("…")
                 else:
                     value = excel_value(column, app.value(code, column))
                 cell = self._cell(sheet, row, i, value, EXCEL_FORMATS[column][0])
@@ -1985,7 +1995,9 @@ class ExcelWriter:
                     cell.font = Font(bold=True)
             row += 1
         sheet.cell(row=row + 1, column=1, value=(
-            f"出力: {self.now:%Y-%m-%d %H:%M}。バリュエーションは yfinance から取得、騰落率から右は保存済みの日足から計算。"
+            f"出力: {self.now:%Y-%m-%d %H:%M}。株価は日足の終値。バリュエーション・財務は"
+            f"{FUNDAMENTALS_SOURCES[app.source]}(平均EPS PER・自己資本比率は常にその場計算、予想 PER は常に Yahoo の値。"
+            "銀行・保険・証券・REIT の EV 系は出さない)。騰落率から右は保存済みの日足から計算。"
             "バリュエーションの集計はマイナスの値を除いて計算し、赤い文字は列で一番高い値。テクニカルの集計はマイナスも含む"
         )).font = Font(color="666666", size=9)
         sheet.freeze_panes = "B2"  # 見出しの行と銘柄名の列を固定する
@@ -2110,27 +2122,26 @@ class ExcelWriter:
             ("ベンチマーク", benchmark_label(app.benchmark)),
             ("グループ", app.settings["selected_group"] + ("(資産管理の保有から自動)" if app.is_holdings else "")),
             ("銘柄数", len(app.codes)),
+            ("会社指標の計算方法", FUNDAMENTALS_SOURCES[app.source]),
         ]
         dates = {t.base_date for c in app.codes if (t := app.techs.get(c)) and t.base_date}
         if dates:
             lines.append(("株価データの基準日(最新)", max(dates)))
         lines.append(("", ""))
         for code in app.codes:
-            quote, tech, financials = app.quotes.get(code), app.techs.get(code), app.financials.get(code)
+            tech, fundamentals = app.techs.get(code), app.funds.get(code)
             notes = []
-            if quote is None:
-                notes.append("指標: 取得中")
-            elif quote.error:
-                notes.append(f"指標の取得に失敗: {quote.error}")
+            if fundamentals is not None:
+                notes.append(f"会社指標の取得 {fundamentals.fetched_at.replace('T', ' ')[:16]}"
+                             f"(直近の決算 {fundamentals.latest.end if fundamentals.latest else 'なし'})")
+            if app.fund_error(code):
+                notes.append(f"会社指標の取得に失敗: {app.fund_error(code)}")
             if tech is not None and tech.error:
                 notes.append(f"テクニカル: {tech.error}")
             elif tech is not None:
                 notes.append(f"株価の基準日 {tech.base_date}")
             if app.glitches.get(code):
                 notes.append("異常値として除いた日: " + "、".join(app.glitches[code]))
-            if financials is not None:
-                notes.append(f"業績の取得 {financials.fetched_at.replace('T', ' ')[:16]}"
-                             + (f"(失敗: {financials.error})" if financials.error else f"({financials.currency})"))
             lines.append((f"{code} {app.stock_name(code)}", " / ".join(notes)))
         if app.glitches.get(app.benchmark):
             lines.append((f"ベンチマーク {app.benchmark}", "異常値として除いた日: " + "、".join(app.glitches[app.benchmark])))

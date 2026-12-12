@@ -9,8 +9,8 @@
     2 銘柄ごとに、両方に値がある日だけで終値をそろえ、前日比リターンの相関係数・ベータを出す。
     使えるリターンが MIN_DAYS 日より少ない、または値動きがない(分散 0)なら算出不能(None)。
 業績
-    yfinance の年次の財務諸表(income_stmt)から、売上高・営業利益・純利益を取得し、
-    financials_cache.json にキャッシュする(30 日ごとに取り直す)。
+    会社指標のストア(core_fundamentals.py の fundamentals_database)の年次の正規化層から、
+    売上高・営業利益・純利益を読む(financials_from)。取得・保存は core_fundamentals が行う。
 
 使い方(他のプログラムから):
     daily = core_gather.load_saved(csv_path_for("7203"))
@@ -18,31 +18,19 @@
     corr = pair_correlation(close_a, close_b, window=250)
 """
 
-import json
-import logging
 import math
-import os
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
 
-from core_gather import BASE_DIR
-from core_markets import JP, display_code, market_of
+from core_fundamentals import Fundamentals
+from core_markets import display_code
 from core_indicators import atr as core_atr, sma
 from core_oscillators import RSI
 
 TRADING_DAYS = 250   # 1 年の営業日数(年率換算・1 年の期間に使う)
 MIN_DAYS = 20        # 相関・ベータの計算に最低限要るリターンの日数
-FINANCIALS_CACHE_PATH = BASE_DIR / "financials_cache.json"
-FINANCIALS_REFRESH_DAYS = 30
-FORMAT_VERSION = 1
-
-# 取得できなかった銘柄について yfinance が出すエラー表示を抑える(結果はこのプログラムで表示する)
-logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 # 相関の期間(表示名 -> リターンの日数。None は全期間)
 CORRELATION_PERIODS = {"3か月": 60, "6か月": 120, "1年": 250, "全期間": None}
@@ -252,14 +240,6 @@ def correlation_matrix(closes: dict[str, pd.Series], window: int | None) -> dict
 # ---- 業績 ----
 
 ITEMS = {"revenue": "売上高", "operating_income": "営業利益", "net_income": "純利益"}
-# 項目 -> income_stmt の行(先にあるものを使う)。営業利益は EBIT で代用しない(中身が違うため)
-STATEMENT_ROWS = {
-    "revenue": ("Total Revenue",),
-    "operating_income": ("Operating Income",),
-    "net_income": ("Net Income", "Net Income Common Stockholders"),
-}
-
-
 @dataclass(frozen=True)
 class FiscalYear:
     """1 期分の業績(通貨は Financials.currency)。"""
@@ -289,43 +269,17 @@ class Financials:
     error: str = ""
 
 
-def _number(value) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
+def financials_from(f: Fundamentals | None) -> Financials | None:
+    """会社指標のストアの 1 銘柄から、業績(年次の売上高・営業利益・純利益。古い順)を作る。"""
+    if f is None:
         return None
-    return number if math.isfinite(number) else None
-
-
-def fetch_financials(code: str) -> Financials:
-    """yfinance から 1 銘柄の年次の業績を取得する。取得できなければ error を入れて返す(例外は出さない)。"""
-    now = datetime.now().isoformat(timespec="seconds")
-    if market_of(code) is not JP:  # 東証以外の業績は、今は取得しない(取りに行かない)
-        return Financials(code, [], market_of(code).currency, now, US_NOT_SUPPORTED)
-    try:
-        ticker = yf.Ticker(f"{code}.T")
-        statement = ticker.income_stmt
-        try:
-            currency = ticker.info.get("financialCurrency") or "JPY"
-        except Exception:  # noqa: BLE001  通貨が取れなくても業績は使う
-            currency = "JPY"
-    except Exception as e:  # noqa: BLE001  通信の失敗など
-        return Financials(code, [], "JPY", now, f"{type(e).__name__}: {e}")
-    if statement is None or statement.empty:
-        return Financials(code, [], currency, now, "財務諸表のデータがありません")
-    years = []
-    for end in statement.columns:
-        values = {}
-        for item, rows in STATEMENT_ROWS.items():
-            values[item] = next((v for row in rows if row in statement.index
-                                 and (v := _number(statement.at[row, end])) is not None), None)
-        if all(v is None for v in values.values()):
-            continue  # 古い期で中身がないことがある
-        years.append(FiscalYear(f"{pd.Timestamp(end):%Y-%m-%d}", **values))
-    years.sort(key=lambda y: y.end)
-    if not years:
-        return Financials(code, [], currency, now, "売上高・営業利益・純利益が取れません")
-    return Financials(code, years, currency, now)
+    years = [FiscalYear(p.end, p.item("revenue"), p.item("operating_income"), p.item("net_income"))
+             for p in f.annual]
+    years = [y for y in years if any(y.item(name) is not None for name in ITEMS)]  # 古い期で中身がないことがある
+    error = f.error if not years else ""  # 決算が読めていれば、直近値(info)だけの失敗は業績には出さない
+    if not years and not error:
+        error = "売上高・営業利益・純利益が取れません"
+    return Financials(f.code, years, f.currency, f.fetched_at, error)
 
 
 def growth(previous: float | None, current: float | None) -> float | None:
@@ -356,61 +310,6 @@ def indexed(values: list[float | None]) -> tuple[list[float | None], str]:
     if base <= 0:
         return [], "基準の期の値が 0 以下のため、指数化できません"
     return [None if v is None else v / base * 100 for v in values], ""
-
-
-class FinancialsCache:
-    """financials_cache.json の読み書き。"""
-
-    def __init__(self, path: Path = FINANCIALS_CACHE_PATH):
-        self.path = path
-        self.items: dict[str, Financials] = {}
-
-    def load(self) -> None:
-        """ファイルを読み込む。ない・壊れているときは空のまま(キャッシュなので取り直せばよい)。"""
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        items = data.get("items") if isinstance(data, dict) else None
-        for code, saved in (items.items() if isinstance(items, dict) else []):
-            parsed = _parse_financials(code, saved)
-            if parsed is not None:
-                self.items[code] = parsed
-
-    def save(self) -> None:
-        data = {"version": FORMAT_VERSION, "items": {
-            code: {
-                "currency": f.currency, "fetched_at": f.fetched_at, "error": f.error,
-                "years": [[y.end, y.revenue, y.operating_income, y.net_income] for y in f.years],
-            }
-            for code, f in sorted(self.items.items())
-        }}
-        temporary = self.path.with_name(self.path.name + ".tmp")
-        with open(temporary, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(temporary, self.path)
-
-    def get(self, code: str) -> Financials | None:
-        return self.items.get(code)
-
-    def stale_codes(self, codes: list[str], refresh_days: int = FINANCIALS_REFRESH_DAYS,
-                    now: datetime | None = None) -> list[str]:
-        """キャッシュにない銘柄と、取得から refresh_days 日より古い銘柄(重複なし、渡した順)。"""
-        limit = ((now or datetime.now()) - timedelta(days=refresh_days)).isoformat(timespec="seconds")
-        return [c for c in dict.fromkeys(codes) if c not in self.items or self.items[c].fetched_at < limit]
-
-
-def _parse_financials(code, saved) -> Financials | None:
-    if not isinstance(code, str) or not isinstance(saved, dict) or not isinstance(saved.get("fetched_at"), str):
-        return None
-    years = []
-    for item in saved.get("years") if isinstance(saved.get("years"), list) else []:
-        if isinstance(item, list) and len(item) == 4 and isinstance(item[0], str):
-            years.append(FiscalYear(item[0], *(_number(v) for v in item[1:])))
-    currency = saved.get("currency") if isinstance(saved.get("currency"), str) else "JPY"
-    error = saved.get("error") if isinstance(saved.get("error"), str) else ""
-    return Financials(code, sorted(years, key=lambda y: y.end), currency, saved["fetched_at"], error)
 
 
 def _self_test() -> None:
@@ -444,6 +343,17 @@ def _self_test() -> None:
     cleaned, dropped = drop_glitches(prices)
     assert dropped == ["2026-01-05", "2026-01-06"], dropped
     assert list(cleaned["Close"]) == [100, 101, 102, 103, 250, 251, 252]
+
+    # 会社指標のストアから業績を作る(中身のない期は除く)
+    from core_fundamentals import AnnualPeriod
+    store = Fundamentals("7203", fetched_at="2026-12-12T11:00:00", error="info だけ失敗", annual=[
+        AnnualPeriod("2024-03-31", {}, {"equity": 5.0}),
+        AnnualPeriod("2025-03-31", {}, {"revenue": 100.0, "operating_income": 10.0, "net_income": 6.0}),
+    ])
+    financials = financials_from(store)
+    assert [y.end for y in financials.years] == ["2025-03-31"] and financials.years[0].operating_margin == 10
+    assert financials.error == "" and financials_from(None) is None
+    assert financials_from(Fundamentals("1", error="取れません")).error == "取れません"
 
     daily, _ = drop_glitches(load_saved(csv_path_for("7203")))
     bench, bench_dropped = drop_glitches(load_saved(csv_path_for("1306")))

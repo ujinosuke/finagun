@@ -4,6 +4,7 @@ __pycache__/
 # データフォルダ(git 管理外)
 listed_stocks/
 stock_database/
+fundamentals_database/
 
 # ウォッチリストの保存ファイル(個人ごとの登録内容。git 管理外)
 watchlist.json
@@ -34,7 +35,7 @@ test_asset.csv
 dividend_cache.json
 dividend_cache.json.tmp
 
-# 業績のキャッシュ(fina_compare.py が yfinance から取得。git 管理外)
+# 前の版の業績のキャッシュ(今は使わない。会社指標は fundamentals_database/。git 管理外)
 financials_cache.json
 financials_cache.json.tmp
 
