@@ -19,10 +19,15 @@
                     ウォッチリスト・保有資産の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
                     会社指標(決算など。core_fundamentals.py)は、古い・未取得の銘柄を 1 回に上限の数まで取る。
                     会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す。
+                    銘柄設定の「会社指標全取得」の進み具合・結果も、このカードに出す(中止もここ)。
                     自動取得(core_update.py --stage jp / us)が動いていれば、直近の結果も出す(失敗・停止は警告の色)
-    銘柄一覧       最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
+    銘柄設定       最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
                     listed_stocks に JPX の data_j.xlsx が置かれていれば、ホームを開いたとき(株価データを
                     調べるとき)に、その「日付」の年月の CSV(T2611.csv など)を自動で作る
+                    ボタンは縦に 3 つ: JPX 更新手順・追加銘柄(米国の追加銘柄の編集)・会社指標全取得
+                    (東証と米国の全株式の会社指標を上限なしで取る。core_fundamentals.py --all と同じ。取得から
+                    fundamentals_refresh_days 日以内の銘柄は飛ばす。数時間かかるので、始める前に銘柄数と時間の
+                    目安を出して確かめる)
     ヒートマップ    四角の大きさ = 評価額、色 = 前日比(または含み損益率)。業種ごとにまとめる。
                     ダブルクリックでその銘柄のチャートを開く
     設定            全プログラム共通の設定(settings.json): 色の決まり(海外式・日本式)、ベンチマーク、
@@ -321,6 +326,8 @@ class DataCard:
         self.cancel_button = ttk.Button(line, text="中止", command=self.cancel_gather, state="disabled")
         self.cancel_button.pack(side="left", padx=(PAD, 0))
         ttk.Button(line, text="ログを見る", command=lambda: LogDialog(self.home)).pack(side="right")
+        # 「会社指標全取得」(銘柄設定のカードのボタン)の取得も、このカードの進み具合・中止で扱う
+        self.fund_only = False  # 今の取得が「会社指標全取得」か(中止の案内を変える)
         self.progress = ttk.Progressbar(body, mode="determinate")
         self.progress.pack(side="top", fill="x", pady=(PAD, 0))
         ttk.Label(body, textvariable=self.result_var, style="CardMuted.TLabel", wraplength=300,
@@ -466,10 +473,7 @@ class DataCard:
                       "始めますか?", parent=self.card,
         ):
             return
-        self.gathering = True
-        self.cancel.clear()
-        self.update_button.configure(state="disabled")
-        self.cancel_button.configure(state="normal")
+        self._begin(fund_only=False)
         self.progress.configure(maximum=len(codes), value=0)
         self.result_var.set("準備中…(ウォッチリスト・保有の銘柄を調べています)")
         self.priority_done = False
@@ -492,13 +496,81 @@ class DataCard:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _begin(self, fund_only: bool) -> None:
+        """取得を始める(ボタンを止め、中止を押せるようにする)。"""
+        self.gathering = True
+        self.fund_only = fund_only
+        self.cancel.clear()
+        self.update_button.configure(state="disabled")
+        self.home.listed_card.fund_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+
+    # ---- 会社指標全取得 ----
+
+    def start_fund_all(self) -> None:
+        """東証と米国の全株式の会社指標を取る。先に取る銘柄を数え(別のスレッドで)、確認してから始める。"""
+        if self.gathering:
+            return
+        self._begin(fund_only=True)
+        self.progress.configure(value=0)
+        self.result_var.set("会社指標を取る銘柄を数えています…")
+        refresh_days = load_settings().fundamentals_refresh_days
+
+        def count():
+            try:
+                listed = core_fundamentals.listed_stock_codes()
+                codes = core_fundamentals.refresh_order(listed, refresh_days=refresh_days)
+                self.queue.put(("fund_targets", codes, len(listed), refresh_days))
+            except Exception as e:  # noqa: BLE001  銘柄一覧がないなど。画面に出す
+                self.queue.put(("error", f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=count, daemon=True).start()
+
+    def _confirm_fund_all(self, codes: list[str], listed: int, refresh_days: int) -> None:
+        """時間がかかることを確かめてから、会社指標の取得を始める。"""
+        if self.cancel.is_set():
+            self._finish("cancelled", ("cancelled",))
+            return
+        if not codes:
+            self._finish("fund_none", ("fund_none", listed, refresh_days))
+            return
+        # 1 銘柄 1 秒ほど(同時に 2 銘柄・1 銘柄ごとに 1 秒あける。アクセス制限の待ちは含まない)
+        hours = len(codes) / 3600
+        estimate = f"約 {hours:.1f} 時間" if hours >= 1 else f"約 {max(1, round(len(codes) / 60))} 分"
+        if not messagebox.askyesno(
+            APP_NAME, f"東証と米国の全株式({listed:,} 銘柄)の会社指標(決算など)を取ります。\n"
+                      f"取得から {refresh_days} 日以内の銘柄は飛ばすので、取るのは {len(codes):,} 銘柄です。\n\n"
+                      f"時間がかかります({estimate}が目安。1 銘柄 1 秒ほど)。\n"
+                      "取得中もほかのプログラムは使えます。途中で中止しても、取った分は保存され、"
+                      "次は続きから取ります。\n\n始めますか?", parent=self.card,
+        ):
+            self._finish("fund_none", ("fund_none", None, refresh_days))
+            return
+        self.progress.configure(maximum=len(codes), value=0)
+        self.result_var.set(f"会社指標 取得中… 0 / {len(codes):,} 銘柄")
+        logger.info("ホームの「会社指標全取得」で会社指標を取得: %s 銘柄", f"{len(codes):,}")
+
+        def work():
+            started = time.time()
+            try:
+                result = core_fundamentals.fetch_and_save(
+                    codes, on_progress=lambda done, total: self.queue.put(("progress", "会社指標", done, total)),
+                    cancel=self.cancel)
+                self.queue.put(("fund_done", result, time.time() - started))
+            except Exception as e:  # noqa: BLE001  通信の失敗など。画面に出す
+                logger.exception("会社指標の取得でエラー")
+                self.queue.put(("error", f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def cancel_gather(self) -> None:
-        """データ更新を中止する(100 銘柄の切れ目で止まる)。"""
+        """取得を中止する(株価は 100 銘柄の切れ目、会社指標は今の銘柄が終わったら止まる)。"""
         if self.gathering:
             self.cancel.set()
             self.cancel_button.configure(state="disabled")
-            self.result_var.set(self.result_var.get() + "  中止しています(株価は今の 100 銘柄、会社指標は今の銘柄が"
-                                "終わったら止まります)…")
+            note = ("会社指標は今の銘柄が終わったら止まります" if self.fund_only
+                    else "株価は今の 100 銘柄、会社指標は今の銘柄が終わったら止まります")
+            self.result_var.set(self.result_var.get() + f"  中止しています({note})…")
 
     def poll(self) -> None:
         """別のスレッドから届いた結果を反映する。"""
@@ -526,14 +598,25 @@ class DataCard:
                 self.priority_done = True
                 if not self.cancel.is_set():
                     self.result_var.set("✓ ウォッチリスト・保有の更新完了(残りの銘柄を更新しています)")
+            elif kind == "fund_targets":
+                self._confirm_fund_all(*message[1:])
             else:
                 self._finish(kind, message)
 
     def _finish(self, kind: str, message: tuple) -> None:
         self.gathering = False
         self.update_button.configure(state="normal")
+        self.home.listed_card.fund_button.configure(state="normal")
         self.cancel_button.configure(state="disabled")
-        if kind == "done":
+        if kind == "fund_none":  # 取る銘柄がない・確認で「いいえ」
+            _, listed, refresh_days = message
+            self.result_var.set("" if listed is None else
+                                f"会社指標は全 {listed:,} 銘柄とも、取得から {refresh_days} 日以内です(取る銘柄はありません)。")
+            return
+        if kind == "fund_done":
+            _, result, elapsed = message
+            self.result_var.set(fund_all_summary(result, elapsed))
+        elif kind == "done":
             result = message[1]
             gatherer, elapsed = result.prices, result.elapsed
             counts = defaultdict(int)
@@ -581,27 +664,47 @@ def fund_summary(result: core_update.UpdateResult) -> str:
     return text
 
 
+def fund_all_summary(result: core_fundamentals.FetchResult, elapsed: float) -> str:
+    """「会社指標全取得」の結果の文。"""
+    failed = [f.code for f in result.failures]
+    if result.cancelled:
+        text = f"会社指標の取得を中止しました({result.saved:,} 銘柄を保存。次は続きから取ります)。"
+    else:
+        text = f"完了: 会社指標 {result.saved:,} 銘柄を保存(所要 {elapsed / 60:.1f} 分)"
+    if failed:
+        text += f"\n失敗 {len(failed):,}({' '.join(failed[:5])}{' ほか' if len(failed) > 5 else ''})"
+    if result.stopped and not result.cancelled:
+        text += f"\n{result.stopped}"
+    return text
+
+
 # ---- 銘柄一覧 ----
 
 class ListedCard:
-    """銘柄一覧の版と、月次更新の案内のカード。"""
+    """銘柄設定のカード。銘柄一覧の版と、JPX の月次更新の案内・追加銘柄・会社指標の全取得のボタン。"""
 
     def __init__(self, parent, home: "HomeApp"):
         self.home = home
-        self.card, header, body = make_card(parent, "銘柄一覧", "listed")
+        self.card, header, body = make_card(parent, "銘柄設定", "listed")
         self.listed_var, self.note_var = tk.StringVar(value="―"), tk.StringVar()
         self.convert_note = ""  # 銘柄一覧の CSV を自動で作った(作れなかった)ときの知らせ
         ttk.Label(body, textvariable=self.listed_var, style="Card.TLabel", font=fonts(parent)["body_bold"]).pack(
             side="top", anchor="w")
         ttk.Label(body, textvariable=self.note_var, style="CardWarning.TLabel", wraplength=260,
                   justify="left").pack(side="top", anchor="w", pady=(2, 0))
-        ttk.Label(body, text="JPX が毎月、前月末時点の\n一覧を公開します。", style="CardMuted.TLabel",
-                  justify="left").pack(side="top", anchor="w", pady=(2, 0))
+        # ボタンは縦に 3 つ(幅をそろえる)。JPX 更新手順の右に、手動の更新が要ることを書く
         buttons = ttk.Frame(body, style="CardInner.TFrame")
         buttons.pack(side="top", anchor="w", pady=(PAD2, 0))
-        ttk.Button(buttons, text="更新の手順", command=lambda: ListedGuideDialog(home)).pack(side="left")
+        ttk.Button(buttons, text="JPX 更新手順", command=lambda: ListedGuideDialog(home)).grid(
+            row=0, column=0, sticky="ew")
+        ttk.Label(buttons, text="JPXは毎月手動で\n更新が必要です", style="CardMuted.TLabel",
+                  justify="left").grid(row=0, column=1, sticky="w", padx=(PAD, 0))
         # 米国の追加銘柄(listed_stocks/user_symbols.csv)の編集と、米国の銘柄一覧への反映
-        ttk.Button(buttons, text="追加銘柄", command=lambda: UserSymbolsDialog(home)).pack(side="left", padx=(PAD, 0))
+        ttk.Button(buttons, text="追加銘柄", command=lambda: UserSymbolsDialog(home)).grid(
+            row=1, column=0, sticky="ew", pady=(PAD, 0))
+        # 東証と米国の全株式の会社指標を取る(滅多に使わないので、ここに置く)。進み具合は株価データのカードに出す
+        self.fund_button = ttk.Button(buttons, text="会社指標全取得", command=home.data_card.start_fund_all)
+        self.fund_button.grid(row=2, column=0, sticky="ew", pady=(PAD, 0))
 
     def set_convert_results(self, results: list[core_listup_stocks.ConvertResult]) -> None:
         """data_j.xlsx から CSV を作った・作れなかったことを、カードに出す(次の show で表示)。
@@ -618,7 +721,7 @@ class ListedCard:
         if name is None:
             self.listed_var.set("銘柄一覧がありません")
             self.note_var.set("\n".join(filter(None, [
-                self.convert_note, "「更新の手順」を見て、銘柄一覧を用意してください。"])))
+                self.convert_note, "「JPX 更新手順」を見て、銘柄一覧を用意してください。"])))
             return
         month = core_gather.listed_month(name)
         self.listed_var.set(f"{month[0]}年{month[1]}月版({name})" if month else name)
