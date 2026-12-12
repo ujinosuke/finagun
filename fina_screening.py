@@ -54,6 +54,7 @@
                     「ハートをウォッチリストへ」で、ハートの銘柄をウォッチリストのグループに足す
 
 判定は 1 銘柄ごとに独立しているので、複数のプロセスに分けて同時に行う。サムネイルの作成も同じ(gui_thumbgrid)。
+判定そのもの(judge・scan)・市場の選択肢・結果のまとめは core_screening.py にあり、MCP サーバー(core_mcp_server.py)と共通。
 """
 
 import math
@@ -63,18 +64,15 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, replace
-from functools import partial
+from dataclasses import replace
 from tkinter import messagebox, simpledialog, ttk
 
-import numpy as np
 import pandas as pd
 
 from core_condition import CONDITIONS
-from core_fundamentals import is_target, screening_values
-from core_gather import APP_DIR, csv_path_for, load_saved
-from core_markets import COMMODITY, CRYPTO, FX, JP, US, US_INDEX_MARKET, display_code, format_price, market_of
+from core_gather import APP_DIR
+from core_markets import COMMODITY, CRYPTO, FX, US, display_code, format_price
+from core_screening import MARKET_ALIASES, MARKETS, Judgement, market_codes, scan, summarize
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
 from core_stocks import load_listed
 from core_strategies import (
@@ -91,39 +89,7 @@ from gui_menu import bind_tree, popup_stock_menu
 from gui_thumbgrid import MARKS, ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import add_to_watchlist, ask_watchlist_group
 
-# 市場の選択肢(表示名 -> (市場, 「市場・商品区分」に含む文字))。先頭が最初に選ばれる。
-# 空文字はその市場のすべて(東証は ETF や REIT も含む。core_gather.py が取得しない市場は除く。
-# 米国は指数を除く構成銘柄。FX はペアの一覧 F2612.csv などの全ペア。コモディティは決まった 19 本、
-# 暗号通貨は組み合わせの一覧 K2612.csv などの全部)
-MARKETS = {
-    "プライム": (JP, "プライム"),
-    "スタンダード": (JP, "スタンダード"),
-    "グロース": (JP, "グロース"),
-    "東証すべて": (JP, ""),
-    "米国すべて": (US, ""),
-    "米国 S&P 500": (US, "S&P 500"),
-    "米国 Nasdaq-100": (US, "Nasdaq-100"),
-    "FX": (FX, ""),
-    "コモディティ": (COMMODITY, ""),
-    "暗号通貨": (CRYPTO, ""),
-}
-MARKET_ALIASES = {"すべて": "東証すべて"}  # 前の版の名前(--market で使える)
-
-
-def market_codes(listed: pd.DataFrame, choice: str) -> list[str]:
-    """市場の選択肢に入る銘柄のコード(銘柄一覧の順)。"""
-    market, keyword = MARKETS[choice]
-    kinds = listed["市場・商品区分"].fillna("")
-    in_market = pd.Series([market_of(code) is market for code in listed.index], index=listed.index)
-    if market is US:
-        chosen = in_market & (kinds != US_INDEX_MARKET) & kinds.str.contains(keyword, regex=False)
-    else:
-        chosen = in_market & kinds.str.startswith(keyword)
-    return listed.index[chosen].tolist()
-# 同時に動かすプロセスの数
-WORKERS = max(1, min((os.cpu_count() or 2) - 1, 8))
-# 1 つのプロセスにまとめて渡す銘柄数。小さいほど進み具合が細かく分かり、中止も早く効く
-CHUNK_SIZE = 16
+# 判定(judge)・市場の選択肢(MARKETS)・まとめ(summarize)は core_screening.py(MCP サーバーと共通)
 POLL_INTERVAL = 100  # 判定結果を画面に反映する間隔(ミリ秒)
 PANEL_WIDTH = 400    # 条件パネルの幅(ピクセル)
 CHART_GEOMETRY = "1100x760"  # チャートのウィンドウの最初の大きさ
@@ -161,81 +127,6 @@ MARK_FILTERS = {
     "印のあるものだけ": set(MARKS),
 }
 VIEWS = ("リスト", "サムネイル")
-
-
-@dataclass(frozen=True)
-class SignalHit:
-    """直近 N 本以内に点灯したシグナル 1 つ(点灯した最後の足)。"""
-    label: str           # 条件の行の表示(例: SMAクロス(5,25) の「ゴールデン」)
-    condition: str       # パラメータ込みのコンディションの名前(チャートに出すときに使う)
-    date: pd.Timestamp
-    note: str = ""
-
-
-@dataclass(frozen=True)
-class Judgement:
-    """1 銘柄の判定結果。"""
-    code: str
-    date: pd.Timestamp | None = None  # 最新の足の日付
-    close: float = math.nan
-    change: float = math.nan          # 前日比(%)
-    matched: bool = False             # 条件セットに合ったか
-    signals: tuple[SignalHit, ...] = ()  # 点灯したシグナル(合図の日の新しい順)
-    reasons: tuple[str, ...] = ()     # フィルターの根拠(最新の足の note)と、財務条件の値
-    no_fundamentals: bool = False     # 財務条件を調べようとして、決算が保存されていなかった
-    error: str = ""                   # 判定できなかった理由。判定できたら空
-
-    @property
-    def signal_date(self) -> pd.Timestamp | None:
-        """合図の日(いちばん新しいシグナルの日)。フィルターだけの条件なら最新の足の日。"""
-        return self.signals[0].date if self.signals else self.date
-
-
-def judge(condition_set: ConditionSet, code: str) -> Judgement:
-    """1 銘柄が条件セットに合うかを調べる。
-
-    別のプロセスで動かすので、1 銘柄の失敗で全体が止まらないよう、例外は結果として返す。
-    """
-    try:
-        daily = load_saved(csv_path_for(code))
-        if daily is None or daily.dropna().empty:
-            return Judgement(code, error="データがありません")
-        daily = daily.dropna()
-        close = daily["Close"]
-        change = (close.iloc[-1] / close.iloc[-2] - 1) * 100 if len(close) > 1 else math.nan
-        base = dict(code=code, date=daily.index[-1], close=float(close.iloc[-1]), change=float(change))
-
-        result = condition_set.evaluate(daily)
-        frames = result.frames
-        start = max(len(daily) - condition_set.freshness_days, 0)  # 直近 N 本の最初の行
-        signals = []
-        for row, hit, frame in zip(condition_set.signals, result.signal_hits, frames):
-            rows = np.flatnonzero(hit.to_numpy()[start:])
-            if rows.size:
-                i = start + int(rows[-1])
-                note = str(frame["note"].iloc[i]) if "note" in frame else ""
-                signals.append(SignalHit(row.label, row.built.name, daily.index[i], note))
-        signals.sort(key=lambda s: s.date, reverse=True)
-        filters_ok = bool(result.filter_ok.iloc[-1])
-        matched = filters_ok and (bool(signals) or not condition_set.signals)
-        reasons = []
-        if matched:
-            for row, frame in zip(condition_set.filters, frames[len(condition_set.signals):]):
-                note = "" if row.exclude or "note" not in frame else str(frame["note"].iloc[-1])
-                reasons.append(f"{'除外(当てはまらず)' if row.exclude else '条件'}: {row.label} {note}".rstrip())
-        no_fundamentals = False
-        if matched and condition_set.fundamentals:  # 決算は、ほかの条件に合った銘柄だけ読む
-            values = screening_values(code, base["close"])
-            no_fundamentals = values is None and is_target(code)  # ETF・REIT などは数えない
-            for row in condition_set.fundamentals:
-                value = None if values is None else values.get(row.metric)
-                matched = matched and row.check(value)
-                shown = "—" if value is None else f"{value:,.1f}{' 倍' if row.unit == '倍' else '%'}"
-                reasons.append(f"財務: {row.name} {shown}({row.label.removeprefix(row.name + ' ')})")
-        return Judgement(**base, matched=matched, signals=tuple(signals), reasons=tuple(reasons),
-                         no_fundamentals=no_fundamentals)
-    except Exception as e:  # noqa: BLE001  壊れた CSV など、理由を問わず次の銘柄へ進む
-        return Judgement(code, error=f"{type(e).__name__}: {e}")
 
 
 def open_compare(group: str) -> None:
@@ -554,12 +445,7 @@ class ScreeningFrame(ttk.Frame):
         最後に、終わりの合図として None(正常・中止)または例外(失敗)を入れる。
         """
         try:
-            with ProcessPoolExecutor(max_workers=WORKERS) as pool:
-                for judgement in pool.map(partial(judge, condition_set), codes, chunksize=CHUNK_SIZE):
-                    if self.cancel.is_set():
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        break
-                    self.queue.put(judgement)
+            scan(condition_set, codes, on_result=self.queue.put, cancel=self.cancel)
             self.queue.put(None)
         except Exception as e:  # noqa: BLE001  プロセスを起動できないなど。画面に出して終える
             self.queue.put(e)
@@ -705,18 +591,16 @@ class ScreeningFrame(ttk.Frame):
         """結果のまとめ(該当した銘柄数や、判定できなかった銘柄数)。"""
         if latest is None:
             return "判定できた銘柄がありません。先に core_gather.py で株価を取得してください。"
-        text = f"{latest:%Y-%m-%d} 時点: {hit_count} 銘柄が該当 / 判定 {len(judged)} 銘柄"
+        counts = summarize(self.results, self.total)  # MCP サーバーと同じ数え方(core_screening)
+        text = f"{latest:%Y-%m-%d} 時点: {hit_count} 銘柄が該当 / 判定 {counts.judged} 銘柄"
         if self.scanned.signals:
             text += f"(シグナルは直近 {self.scanned.freshness_days} 本以内)"
-        if len(self.results) < self.total:
+        if counts.cancelled:
             text += f"(中止。全 {self.total} 銘柄)"
-        stale = sum(j.date < latest for j in judged)
-        missing = sum(j.error == "データがありません" for j in self.results)
-        failed = len(self.results) - len(judged) - missing
         notes = [
             f"{label} {count} 銘柄"
-            for label, count in (("データが古い", stale), ("データなし", missing), ("判定に失敗", failed),
-                                 ("決算が未保存で財務条件に合わず", sum(j.no_fundamentals for j in judged)))
+            for label, count in (("データが古い", counts.stale), ("データなし", counts.missing),
+                                 ("判定に失敗", counts.failed), ("決算が未保存で財務条件に合わず", counts.no_fundamentals))
             if count
         ]
         return text + ("\n" + "、".join(notes) if notes else "")

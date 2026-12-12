@@ -13,6 +13,14 @@ stock_database の銘柄別 CSV(日足)と、listed_stocks の銘柄一覧、fun
     search_stock      銘柄名・コードの一部で銘柄を探す(東証・米国・金利・FX・コモディティ・暗号通貨)
     get_data_status   データ全体の最終日と収録銘柄数(東証・米国・金利・FX・コモディティ・暗号通貨)
     get_fundamentals  会社指標(PER・PBR・ROE など)と、直近の年次決算の要約(東証・米国の株式。保存済みの分だけ)
+    スクリーニング(Phase 10。非同期ジョブ。判定は画面と同じ core_screening、ジョブは core_jobs):
+    list_screening_presets     条件セット(保存・組み込み・ストラテジー)の一覧
+    list_screening_conditions  直接指定できる条件(財務の指標・コンディション・市場)の一覧
+    start_screening            スクリーニングを裏で始め、ジョブ ID をすぐに返す(同時に 1 つだけ)
+    get_job_status             ジョブの状態・全銘柄数・終わった数・%・経過時間
+    get_job_result             完了したジョブの結果(該当銘柄。件数の上限つき)
+    ジョブはメモリにだけ置く(サーバーが終われば消える。core_jobs.MAX_KEPT 件を超えたら古いものから消す)。
+    判定は複数のプロセスで行う(子のプロセスの標準出力は MCP のやり取りとは別)。
 
 東証の銘柄は "7716"、米国株・米国指数は "U_AAPL"・"U_GSPC" の形(core_markets.py の銘柄キー)。
 米国は "AAPL"・"^GSPC"・"BRK.B" の形でも受け付ける(同じ形の東証のコードに株価データがあれば東証を優先)。
@@ -32,16 +40,19 @@ unit に値の単位(穀物などは "セント/ブッシェル" のようにセ
 
 import contextlib
 import functools
+import json
 import logging
 import re
 import sys
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
+from core_condition import CONDITION_TYPES
 from core_fundamentals import (
     NOT_SUPPORTED, SOURCES, ev_applicable_code, is_target, load_fundamentals, metrics as fundamental_metrics, supported,
 )
@@ -51,8 +62,16 @@ from core_markets import (
     crypto_pair, display_code, fx_name, fx_pair, has_volume, is_commodity, is_crypto, is_fx, is_index, is_rate, market_of,
     parse_code,
 )
+from core_jobs import JOBS
+from core_screening import (
+    KIND_BUILTIN, KIND_STRATEGY, KIND_USER, MARKET_ALIASES, MARKETS, Judgement, hits as screening_hits, market_codes,
+    presets as screening_presets, scan, summarize,
+)
 from core_settings import __version__
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
+from core_strategies import (
+    DEFAULT_FRESHNESS, FUNDAMENTAL_METRICS, MAX_FRESHNESS, ConditionRow, ConditionSet, FundamentalRow,
+)
 
 HISTORY_DEFAULT = 30   # get_price_history の既定の営業日数
 HISTORY_MAX = 120      # get_price_history の上限の営業日数
@@ -85,6 +104,9 @@ server = MCPServer(
         "数字にはいつの値かを表す日付が付いています。最新のデータの日付は get_data_status で確かめられます(市場ごと)。"
         "会社指標(PER・PBR・ROE・自己資本比率など)と直近の年次決算の要約は get_fundamentals で読めます"
         "(東証・米国の株式で、ToreCan に決算が保存してある銘柄だけ)。"
+        "スクリーニング(条件に合う銘柄を全銘柄から探す。例: PER 15 倍以下で自己資本比率 50% 以上の東証プライム銘柄)は、"
+        "start_screening で始めて(ジョブ ID がすぐ返る)、get_job_status で進み具合を確かめ、"
+        "完了したら get_job_result で結果を受け取ります。保存済みの条件セットは list_screening_presets で分かります。"
     ),
 )
 
@@ -493,6 +515,413 @@ def _status_dict(status) -> dict:
         "listed": status.listed_name,           # 最新の銘柄一覧(例 東証 "T2611"、米国 "U2612")
         "listed_without_data": status.listed_missing,
     }
+
+
+# ---- スクリーニング(非同期ジョブ。Phase 10) ----
+# 判定は core_screening(画面の fina_screening.py と同じ)、ジョブは core_jobs。条件セットの保存・変更はしない。
+
+SCREENING_KIND = "screening"     # ジョブの種類
+DEFAULT_MARKET = "東証すべて"     # start_screening の既定の市場
+RESULT_DEFAULT = 50              # get_job_result で返す銘柄数の既定
+RESULT_MAX = 300                 # get_job_result で 1 回に返す銘柄数の上限
+# 市場の別名(英語・短い書き方 -> core_screening.MARKETS の名前)
+MARKET_NAMES = {
+    "prime": "プライム", "standard": "スタンダード", "growth": "グロース",
+    "東証": "東証すべて", "tse": "東証すべて", "jp": "東証すべて", "japan": "東証すべて", "日本": "東証すべて",
+    "us": "米国すべて", "米国": "米国すべて", "usa": "米国すべて",
+    "s&p500": "米国 S&P 500", "sp500": "米国 S&P 500", "s&p 500": "米国 S&P 500", "米国s&p500": "米国 S&P 500",
+    "nasdaq-100": "米国 Nasdaq-100", "nasdaq100": "米国 Nasdaq-100", "米国nasdaq-100": "米国 Nasdaq-100",
+    "fx": "FX", "commodity": "コモディティ", "commodities": "コモディティ", "crypto": "暗号通貨",
+    **MARKET_ALIASES,
+}
+BOUND_NAMES = {"min": "min", "以上": "min", ">=": "min", "≧": "min", "gte": "min", "下限": "min",
+               "max": "max", "以下": "max", "<=": "max", "≦": "max", "lte": "max", "上限": "max"}
+
+
+def _plain(text) -> str:
+    """比べるための文字(全角→半角・小文字・前後の空白なし)。"""
+    return unicodedata.normalize("NFKC", str(text)).strip().lower()
+
+
+def _market_choice(market) -> str:
+    """市場の指定を core_screening.MARKETS の名前にする。"""
+    text = _plain(market or DEFAULT_MARKET)
+    for name in MARKETS:
+        if _plain(name) == text:
+            return name
+    for alias, name in MARKET_NAMES.items():
+        if _plain(alias) == text or _plain(alias).replace(" ", "") == text.replace(" ", ""):
+            return name
+    raise ToolFailure(f"市場の指定が正しくありません: {market!r}(使えるもの: {'、'.join(MARKETS)}。"
+                      "prime・us・sp500 などの英語の書き方も可)")
+
+
+def _rows_arg(value, what: str) -> list:
+    """条件の並びの引数(リスト。JSON の文字列で来ても受け付ける)。"""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise ToolFailure(f"{what} は条件のリスト(JSON の配列)で指定してください: {value!r}") from None
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list):
+        raise ToolFailure(f"{what} は条件のリストで指定してください: {value!r}")
+    return value
+
+
+def _fundamental_row(item) -> FundamentalRow:
+    """財務条件 1 つ({"metric": "per", "bound": "max", "value": 15})。指標は表示名("PER")、向きは "以下" でも可。"""
+    if not isinstance(item, dict):
+        raise ToolFailure(f"財務条件は {{\"metric\": \"per\", \"bound\": \"max\", \"value\": 15}} の形で指定してください: {item!r}")
+    metric = _plain(item.get("metric", ""))
+    key = next((k for k, spec in FUNDAMENTAL_METRICS.items() if metric in (k, _plain(spec[0]))), None)
+    if key is None:
+        choices = "、".join(f"{k}({spec[0]})" for k, spec in FUNDAMENTAL_METRICS.items())
+        raise ToolFailure(f"財務条件の指標がありません: {item.get('metric')!r}(使えるもの: {choices})")
+    bound = BOUND_NAMES.get(_plain(item.get("bound", FUNDAMENTAL_METRICS[key][2])))
+    if bound is None:
+        raise ToolFailure(f"財務条件の向き(bound)は \"min\"(以上)か \"max\"(以下)で指定してください: {item.get('bound')!r}")
+    value = item.get("value")
+    if isinstance(value, str):
+        try:
+            value = float(_plain(value).rstrip("%倍 "))
+        except ValueError:
+            pass
+    try:
+        return FundamentalRow(key, bound, value)
+    except ValueError as e:
+        raise ToolFailure(str(e)) from None
+
+
+def _condition_row(item, exclude_allowed: bool) -> ConditionRow:
+    """シグナル・フィルター 1 つ({"condition": "SMAクロス", "state": "up", "params": {"fast": 5, "slow": 25}})。
+
+    状態は表示名("ゴールデン")でも可。除外("exclude": true)はフィルターだけ。
+    """
+    if not isinstance(item, dict):
+        raise ToolFailure(f"条件は {{\"condition\": \"SMAクロス\", \"state\": \"up\", \"params\": {{...}}}} の形で"
+                          f"指定してください: {item!r}")
+    condition = str(item.get("condition", "")).strip()
+    kind = next((k for k in CONDITION_TYPES if _plain(k) == _plain(condition)), None)
+    if kind is None:
+        raise ToolFailure(f"コンディションの種類がありません: {condition!r}(使えるもの: {'、'.join(CONDITION_TYPES)}。"
+                          "詳しくは list_screening_conditions)")
+    params = item.get("params") or {}
+    if not isinstance(params, dict):
+        raise ToolFailure(f"params は {{\"名前\": 値}} の形で指定してください: {params!r}")
+    try:
+        built = CONDITION_TYPES[kind](**params)
+    except (TypeError, ValueError) as e:
+        raise ToolFailure(f"{kind} のパラメータが正しくありません: {e}") from None
+    state = _plain(item.get("state", ""))
+    state = next((k for k, style in built.states.items() if state in (_plain(k), _plain(style.label))), state)
+    exclude = bool(item.get("exclude", False))
+    if exclude and not exclude_allowed:
+        raise ToolFailure("除外(exclude)はフィルターだけで使えます")
+    try:
+        return ConditionRow(kind, state, params, exclude)
+    except ValueError as e:
+        states = "、".join(f"{k}({s.label})" for k, s in built.states.items())
+        raise ToolFailure(f"{e}(使える状態: {states})") from None
+
+
+def _find_preset(name: str):
+    """プリセットの名前から、プリセットを探す(保存 → 組み込み → ストラテジーの順。"保存: 名前" の形も可)。"""
+    found, problems = screening_presets()
+    text = _plain(name)
+    kind = None
+    for prefix in (KIND_USER, KIND_BUILTIN, KIND_STRATEGY):
+        for sep in (":", ":"):
+            if text.startswith(_plain(prefix + sep)):
+                kind, text = prefix, text.removeprefix(_plain(prefix + sep)).strip()
+    for preset in found:
+        if _plain(preset.name) == text and (kind is None or preset.kind == kind):
+            return preset
+    names = "、".join(f"「{p.name}」({p.kind})" for p in found) or "なし"
+    extra = f"(読めなかったもの: {' / '.join(problems)})" if problems else ""
+    raise ToolFailure(f"条件セット「{name}」がありません。使えるもの: {names}{extra}")
+
+
+def _row_dict(row: ConditionRow, with_exclude: bool) -> dict:
+    data = {"condition": row.condition, "state": row.state, "state_label": row.state_label, "params": dict(row.params),
+            "label": row.label}
+    if with_exclude:
+        data["exclude"] = row.exclude
+    return data
+
+
+def _condition_set_dict(condition_set: ConditionSet) -> dict:
+    """条件セットの中身(JSON 用。start_screening の直接指定と同じ形)。"""
+    return {
+        "summary": condition_set.describe(),
+        "signals": [_row_dict(r, False) for r in condition_set.signals],
+        "filters": [_row_dict(r, True) for r in condition_set.filters],
+        "fundamentals": [{**r.to_json(), "label": r.label} for r in condition_set.fundamentals],
+        "freshness_days": condition_set.freshness_days,
+    }
+
+
+@server.tool(description=(
+    "スクリーニングの条件セット(プリセット)の一覧を返す。kind が \"保存\" は利用者が画面で名前を付けて保存したもの"
+    "(screening_presets.json)、\"組み込み\" は ToreCan に最初からあるもの、\"ストラテジー\" はストラテジーの買い条件。"
+    "それぞれ名前(name)・条件の要約(summary)・シグナル・フィルター・財務条件・シグナルの新鮮さ(freshness_days)を返す。"
+    "start_screening の preset に name を渡すと、その条件セットでスクリーニングできる。読み取りだけで、保存・変更はしない。"
+))
+@tool_guard
+def list_screening_presets() -> dict:
+    """スクリーニングの条件セットの一覧(説明は server.tool の description)。"""
+    found, problems = screening_presets()
+    saved = sum(p.kind == KIND_USER for p in found)
+    return {
+        "count": len(found),
+        "saved_count": saved,
+        "message": None if saved else "保存済みの条件セット(screening_presets.json)はありません。組み込みとストラテジーは使えます。",
+        "presets": [{"name": p.name, "kind": p.kind, **_condition_set_dict(p.condition_set),
+                     "description": p.description or None} for p in found],
+        "problems": problems or None,  # 読めなかった保存の条件セット
+    }
+
+
+@server.tool(description=(
+    "start_screening で直接指定できる条件の一覧を返す: 財務条件の指標(fundamental_metrics。key・名前・単位・既定の向き)、"
+    "シグナル・フィルターに使うコンディション(conditions。condition・状態(states)・パラメータの名前と既定値と範囲)、"
+    "市場(markets)。"
+))
+@tool_guard
+def list_screening_conditions() -> dict:
+    """start_screening で指定できる条件の一覧(説明は server.tool の description)。"""
+    conditions = []
+    for key, cls in CONDITION_TYPES.items():
+        built = cls()
+        conditions.append({
+            "condition": key,
+            "states": {k: s.label for k, s in built.states.items()},
+            "params": [{"name": p.name, "label": p.label, "default": p.default, "min": p.low, "max": p.high}
+                       for p in cls.params],
+            "example_name": built.name,
+        })
+    return {
+        "fundamental_metrics": [{"metric": k, "name": spec[0], "unit": spec[1], "default_bound": spec[2]}
+                                for k, spec in FUNDAMENTAL_METRICS.items()],
+        "bounds": {"min": "以上(下限)", "max": "以下(上限)"},
+        "conditions": conditions,
+        "markets": list(MARKETS),
+        "default_market": DEFAULT_MARKET,
+        "freshness_days": {"default": DEFAULT_FRESHNESS, "max": MAX_FRESHNESS},
+    }
+
+
+@dataclass
+class ScreeningOutcome:
+    """スクリーニングのジョブの結果(get_job_result で、件数を区切って返す)。"""
+    condition_set: ConditionSet
+    market: str
+    total: int
+    results: list[Judgement]
+    listed: pd.DataFrame
+
+
+@server.tool(description=(
+    "スクリーニングを裏で始め、ジョブ ID(job_id)をすぐに返す(東証すべてで 10 秒前後かかる)。"
+    "流れ: start_screening → get_job_status(job_id) で進み具合(全銘柄数 total・終わった数 done・percent・経過時間)を"
+    "数秒おきに確かめ、state が \"done\" になったら get_job_result(job_id) で該当銘柄を受け取る。"
+    "条件の指定は次のどちらか: "
+    "(1) preset に条件セットの名前(list_screening_presets の name。例 \"SMAゴールデンクロス\")。 "
+    "(2) 条件の直接指定。fundamentals(財務条件。すべてを満たす): "
+    "[{\"metric\": \"per\", \"bound\": \"max\", \"value\": 15}, {\"metric\": \"equity_ratio\", \"bound\": \"min\", \"value\": 50}]"
+    "(PER 15 倍以下 かつ 自己資本比率 50% 以上)。metric は per・per_avg3・pbr・psr・ev_ebitda・roe・equity_ratio・"
+    "operating_margin・dividend_yield・revenue_growth(表示名の \"PER\"・\"自己資本比率\" も可)、bound は \"max\"(以下)か"
+    "\"min\"(以上)、value は倍か %(% の指標は 50 = 50%)。"
+    "signals(どれか 1 つが直近 freshness_days 本以内に点灯): [{\"condition\": \"SMAクロス\", \"state\": \"up\", "
+    "\"params\": {\"fast\": 5, \"slow\": 25}}]。filters(最新の足ですべて成り立つ。\"exclude\": true で除外): "
+    "[{\"condition\": \"終値とSMA\", \"state\": \"up\", \"params\": {\"period\": 200}}]。"
+    "使えるコンディション・状態・パラメータは list_screening_conditions で分かる。"
+    "freshness_days はシグナルの新鮮さ(既定はプリセットの値か 5)。"
+    f"market は市場: {'・'.join(MARKETS)}(既定 \"{DEFAULT_MARKET}\"。\"prime\"・\"us\"・\"sp500\" の書き方も可)。"
+    "株価・決算は ToreCan に保存してある分だけで判定し、新しく取得はしない(財務条件は保存した決算と最新の終値でその場計算)。"
+    "スクリーニングは同時に 1 つだけ(実行中なら、そのジョブ ID を添えてエラー)。"
+))
+@tool_guard
+def start_screening(preset: str | None = None, fundamentals: list[dict] | str | None = None,
+                    signals: list[dict] | str | None = None, filters: list[dict] | str | None = None,
+                    freshness_days: int | None = None, market: str = DEFAULT_MARKET) -> dict:
+    """スクリーニングのジョブを始める(説明は server.tool の description)。"""
+    direct = [_rows_arg(fundamentals, "fundamentals"), _rows_arg(signals, "signals"), _rows_arg(filters, "filters")]
+    if preset and any(direct):
+        raise ToolFailure("preset と条件の直接指定(fundamentals・signals・filters)は、どちらか一方だけにしてください")
+    if preset:
+        found = _find_preset(preset)
+        condition_set, preset_kind = found.condition_set, found.kind
+    else:
+        if not any(direct):
+            raise ToolFailure("条件がありません。preset(条件セットの名前)か、fundamentals・signals・filters の"
+                              "どれかを指定してください")
+        condition_set = ConditionSet(
+            "",
+            tuple(_condition_row(item, False) for item in direct[1]),
+            tuple(_condition_row(item, True) for item in direct[2]),
+            DEFAULT_FRESHNESS,
+            tuple(_fundamental_row(item) for item in direct[0]),
+        )
+        preset_kind = None
+    if freshness_days is not None:
+        try:
+            freshness = int(freshness_days)
+        except (TypeError, ValueError):
+            raise ToolFailure(f"freshness_days は整数で指定してください: {freshness_days!r}") from None
+        if not 1 <= freshness <= MAX_FRESHNESS:
+            raise ToolFailure(f"freshness_days は 1 〜 {MAX_FRESHNESS} で指定してください: {freshness}")
+        condition_set = replace(condition_set, freshness_days=freshness)
+    choice = _market_choice(market)
+
+    running = JOBS.running(SCREENING_KIND)
+    if running:
+        raise ToolFailure(f"スクリーニングのジョブ {running[0].id} が実行中です。終わってから始めてください"
+                          "(get_job_status で進み具合を確かめられます)")
+    try:
+        listed = load_listed(us=True, fx=True, commodities=True, crypto=True)
+    except FileNotFoundError as e:
+        raise ToolFailure(str(e)) from None
+    codes = market_codes(listed, choice)
+    if not codes:
+        raise ToolFailure(f"市場「{choice}」の銘柄が、銘柄一覧にありません(銘柄一覧を作ってから使ってください)")
+
+    description = f"{preset or condition_set.describe()} / {choice}"
+
+    def work(progress):
+        progress.set_total(len(codes))
+        results = scan(condition_set, codes, on_result=lambda j: progress.advance(), cancel=progress.cancel_event)
+        return ScreeningOutcome(condition_set, choice, len(codes), results, listed)
+
+    def finished(job):
+        if job.state == "done":
+            s = summarize(job.result.results, job.result.total)
+            log.info("スクリーニングのジョブ %s 完了: 該当 %d 銘柄 / 判定 %d 銘柄(%s 時点)、%.1f 秒", job.id,
+                     s.matched_latest, s.judged, "-" if s.latest is None else f"{s.latest:%Y-%m-%d}", job.elapsed)
+        elif job.state == "failed":
+            log.error("スクリーニングのジョブ %s 失敗: %s(%.1f 秒)", job.id, job.error, job.elapsed)
+        else:
+            log.info("スクリーニングのジョブ %s は %s で終わりました", job.id, job.state)
+
+    job = JOBS.start(SCREENING_KIND, work, unit="銘柄", description=description, on_done=finished)
+    log.info("スクリーニングのジョブ %s を開始: %s(%d 銘柄)", job.id, description, len(codes))
+    return {
+        "job_id": job.id,
+        "state": job.state,
+        "market": choice,
+        "total": len(codes),
+        "preset": preset or None,
+        "preset_kind": preset_kind,
+        "conditions": _condition_set_dict(condition_set),
+        "next": "get_job_status(job_id) で進み具合を確かめ、state が done になったら get_job_result(job_id) で結果を受け取る",
+    }
+
+
+def _job(job_id: str):
+    job = JOBS.get(job_id)
+    if job is None:
+        known = "、".join(j.id for j in JOBS.jobs()) or "なし"
+        raise ToolFailure(f"ジョブ {job_id!r} がありません(覚えているジョブ: {known}。"
+                          "ジョブは MCP サーバーを起動し直すと消え、古いものから整理されます)")
+    return job
+
+
+@server.tool(description=(
+    "ジョブ(start_screening などで始めたもの)の状態と進み具合を返す: state(\"running\" 実行中・\"done\" 完了・"
+    "\"failed\" 失敗)、total(全銘柄数)、done(終わった数)、percent、elapsed_seconds(経過時間)。"
+    "done になったら get_job_result で結果を受け取る。存在しない job_id ではエラー。"
+))
+@tool_guard
+def get_job_status(job_id: str) -> dict:
+    """ジョブの状態と進み具合(説明は server.tool の description)。"""
+    return _job(job_id).snapshot()
+
+
+def _hit_dict(j: Judgement, listed: pd.DataFrame) -> dict:
+    """該当した 1 銘柄(JSON 用)。"""
+    def listed_value(column: str) -> str | None:
+        value = listed.at[j.code, column] if j.code in listed.index and column in listed.columns else None
+        return value if isinstance(value, str) and value not in ("", "-") else None
+
+    return {
+        "code": j.code,
+        "ticker": display_code(j.code),
+        "name": listed_value("銘柄名"),
+        "market": listed_value("市場・商品区分"),
+        "industry": listed_value("33業種区分"),
+        "date": f"{j.date:%Y-%m-%d}",
+        "close": price(j.close),
+        "currency": currency_of(j.code),
+        "change_percent": _number(j.change),
+        "signal_date": f"{j.signal_date:%Y-%m-%d}",
+        "signals": [{"label": s.label, "date": f"{s.date:%Y-%m-%d}", "note": s.note or None} for s in j.signals],
+        "reasons": list(j.reasons),
+        "metrics": {key: _number(value) for key, value in j.metric_values} or None,
+    }
+
+
+@server.tool(description=(
+    "完了したジョブの結果を返す。スクリーニングでは、該当銘柄の一覧(hits。合図の日の新しい順。コード・銘柄名・市場・業種・"
+    "終値・前日比・点灯したシグナル・根拠(reasons)・財務条件の指標の値(metrics))と、まとめ(対象銘柄数 total・"
+    "判定できた数 judged・該当数 matched・決算が未保存で外れた数 no_fundamentals・データの最終日 data_date など)。"
+    "該当はデータの最終日に足がある銘柄だけ(画面の「最新の取引日の銘柄だけ」と同じ)。"
+    f"limit は返す銘柄数(既定 {RESULT_DEFAULT}、上限 {RESULT_MAX})、offset は飛ばす数(続きを読むとき)。"
+    "全部返せないときは truncated が true になり、message に件数が出る。"
+    "まだ実行中なら、エラーにせず state と進み具合を返す(少し待ってからもう一度呼ぶ)。"
+))
+@tool_guard
+def get_job_result(job_id: str, limit: int = RESULT_DEFAULT, offset: int = 0) -> dict:
+    """完了したジョブの結果(説明は server.tool の description)。"""
+    job = _job(job_id)
+    status = job.snapshot()
+    if job.state == "running":
+        return {**status, "message": f"まだ実行中です({status['done']} / {status['total']} {job.unit})。"
+                                     "少し待ってから、もう一度 get_job_result を呼んでください"}
+    if job.state != "done":
+        return {**status, "message": f"ジョブは{status['state_label']}しました。結果はありません"}
+    try:
+        limit, offset = int(limit), int(offset)
+    except (TypeError, ValueError):
+        raise ToolFailure(f"limit・offset は整数で指定してください: {limit!r}, {offset!r}") from None
+    if not 1 <= limit <= RESULT_MAX:
+        raise ToolFailure(f"limit は 1 〜 {RESULT_MAX} で指定してください: {limit}")
+    if offset < 0:
+        raise ToolFailure(f"offset は 0 以上で指定してください: {offset}")
+    outcome: ScreeningOutcome = job.result
+    s = summarize(outcome.results, outcome.total)
+    found = screening_hits(outcome.results)
+    page = found[offset:offset + limit]
+    truncated = offset + len(page) < len(found)
+    if truncated:
+        message = (f"該当 {len(found)} 銘柄のうち {offset + 1} 〜 {offset + len(page)} 番目を返しました"
+                   f"(続きは offset={offset + len(page)})")
+    else:
+        message = f"該当 {len(found)} 銘柄" + (f"(全部で {len(found)} 銘柄。{offset + 1} 番目から)" if offset else "")
+    result = {
+        **status,
+        "market": outcome.market,
+        "conditions": _condition_set_dict(outcome.condition_set),
+        "data_date": None if s.latest is None else f"{s.latest:%Y-%m-%d}",  # 判定に使ったデータの最終日
+        "total": s.total,                       # 対象銘柄数(市場の銘柄数)
+        "judged": s.judged,                     # 判定できた銘柄数
+        "matched": len(found),                  # 該当数(データの最終日に足がある銘柄)
+        "matched_stale": s.matched - s.matched_latest,  # 条件には合ったが、データが古い銘柄数(含めていない)
+        "no_fundamentals": s.no_fundamentals if outcome.condition_set.fundamentals else None,
+        "stale": s.stale,                       # データが古い銘柄数(売買停止・上場廃止など)
+        "missing": s.missing,                   # データがない銘柄数
+        "failed": s.failed,                     # 判定に失敗した銘柄数
+        "offset": offset,
+        "returned": len(page),
+        "truncated": truncated,
+        "message": message,
+        "hits": [_hit_dict(j, outcome.listed) for j in page],
+    }
+    if outcome.condition_set.signals:
+        result["freshness_days"] = outcome.condition_set.freshness_days
+    return result
 
 
 def main() -> None:
