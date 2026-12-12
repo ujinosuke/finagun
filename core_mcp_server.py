@@ -70,8 +70,9 @@ server = MCPServer(
     version=__version__,
     instructions=(
         "ToreCan に保存してある日足データ(終値などは株式分割を調整済み)を読み取るサーバーです。"
-        "対象は東証の銘柄(コード例 7716)と、米国株(S&P 500・Nasdaq-100 の構成銘柄。コード例 U_AAPL)・"
-        "米国の主な指数(U_GSPC = ^GSPC、U_IXIC、U_DJI、U_SOX、U_VIX)です。米国は AAPL・^GSPC の形でも指定できます。"
+        "対象は東証の銘柄(コード例 7716)と、米国株(S&P 500・Nasdaq-100 の構成銘柄と、追加の ETF・ADR"
+        "(U_TSM・U_SOXL・U_TLT など)。コード例 U_AAPL)・主な指数(U_GSPC = ^GSPC、U_IXIC、U_DJI、U_SOX、U_VIX、"
+        "U_RUT、香港の U_HSI、日経平均 U_N225、日経平均 ドル建て U_N225USD)です。米国は AAPL・^GSPC の形でも指定できます。"
         "日米の国債の利回り(金利)も読めます(米国 R_US3M・R_US5Y・R_US10Y・R_US30Y、日本 R_JP2Y・R_JP5Y・R_JP10Y・"
         "R_JP20Y・R_JP30Y。US10Y の形でも可)。金利の値は % 単位の利回り(unit が \"%\")で、前日比は change_bp(bp)です。"
         "日本国債の利回りは財務省の公表が 1 営業日ほど遅れます。"

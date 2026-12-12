@@ -48,6 +48,41 @@ US_INDICES = {
     "U_DJI": ("^DJI", "ダウ工業株 30 種平均"),
     "U_SOX": ("^SOX", "フィラデルフィア半導体株指数"),
     "U_VIX": ("^VIX", "VIX 指数"),
+    "U_RUT": ("^RUT", "ラッセル 2000"),
+    "U_HSI": ("^HSI", "ハンセン指数(香港)"),
+    "U_N225": ("^N225", "日経平均株価"),
+}
+# 米国の時間帯で扱わない指数(銘柄キー -> (取引所の時間帯、当日の足を保存し始める時刻))。
+# 日付は取引所の日付(yfinance が取引所の時間帯で返す)。当日の足が確定したかの判定だけを取引所に合わせる。
+# 香港は 16 時、東証は 15 時 30 分に引ける。少し余裕をみる
+INDEX_SESSIONS = {
+    "U_HSI": (ZoneInfo("Asia/Hong_Kong"), 17),
+    "U_N225": (ZoneInfo("Asia/Tokyo"), 16),
+}
+
+# 合成の指標(銘柄キー -> (分子のキー、分母のキー、画面に出すコード、名前))。Yahoo からは取らず、
+# データ更新(core_gather._gather)で 2 つの保存済みの株価 CSV を割って CSV を作る(両方に値がある日だけ)。
+# 米国の銘柄一覧に指数として載せる(検索・ウォッチリスト・チャートは他の指数と同じに扱える)
+SYNTHETICS = {
+    "U_N225USD": ("U_N225", "F_USDJPY", "N225USD", "日経平均 ドル建て(NIKKEI JPYUSD)"),
+}
+
+US_ETF_MARKET = "米国ETF"  # 米国の銘柄一覧で、追加した ETF の行の「市場・商品区分」
+US_ADR_MARKET = "ADR"      # 同じく、米国に上場している外国企業の預託証券(ADR)
+US_STOCK_MARKET = "米国株"  # 同じく、構成銘柄ではない米国の個別株
+# 構成銘柄(S&P 500・Nasdaq-100)とは別に、米国の銘柄一覧に必ず載せる銘柄
+# (銘柄キー -> (名前、市場・商品区分、セクター、サブ業種))。core_listup_us.py を実行し直しても消えない。
+# 構成銘柄にも入っている銘柄は、構成銘柄の行を残す(区分は S&P 500 などのまま)
+US_EXTRAS = {
+    "U_TSM": ("Taiwan Semiconductor Manufacturing", US_ADR_MARKET, "Information Technology", "Semiconductors"),
+    "U_SPCX": ("Space Exploration Technologies (SpaceX)", US_STOCK_MARKET, "Industrials", "Aerospace & Defense"),
+    "U_SOXL": ("Direxion Daily Semiconductor Bull 3X", US_ETF_MARKET, "-", "-"),
+    "U_SOXS": ("Direxion Daily Semiconductor Bear 3X", US_ETF_MARKET, "-", "-"),
+    "U_HYG": ("iShares iBoxx $ High Yield Corporate Bond ETF", US_ETF_MARKET, "-", "-"),
+    "U_XLRE": ("Real Estate Select Sector SPDR Fund", US_ETF_MARKET, "-", "-"),
+    "U_VTV": ("Vanguard Value ETF", US_ETF_MARKET, "-", "-"),
+    "U_TLT": ("iShares 20+ Year Treasury Bond ETF", US_ETF_MARKET, "-", "-"),
+    "U_VTI": ("Vanguard Total Stock Market ETF", US_ETF_MARKET, "-", "-"),
 }
 
 
@@ -305,6 +340,8 @@ def yahoo_ticker(code: str) -> str:
     if market is RATE_JP:
         raise ValueError(f"{code} は yfinance では取得できません(財務省の国債金利情報から取得します)")
     if market is US:
+        if code in SYNTHETICS:
+            raise ValueError(f"{code} は合成の指標なので、yfinance では取得できません(保存済みの CSV から作ります)")
         return US_INDICES[code][0] if code in US_INDICES else code[len(US_PREFIX):]
     if market is FX:
         return f"{code[len(FX_PREFIX):]}=X"
@@ -313,6 +350,24 @@ def yahoo_ticker(code: str) -> str:
     if market is CRYPTO:
         return "-".join(crypto_pair(code))
     return f"{code}.T"
+
+
+def session_of(code: str) -> tuple[ZoneInfo, int]:
+    """当日の足が確定したかの判定に使う (取引所の時間帯、ready_hour)。ふつうは市場の値、香港・東証の指数は取引所の値。"""
+    if code in INDEX_SESSIONS:
+        return INDEX_SESSIONS[code]
+    market = market_of(code)
+    return market.timezone, market.ready_hour
+
+
+def is_synthetic(code: str) -> bool:
+    """合成の指標(SYNTHETICS。Yahoo からは取らず、保存済みの CSV から作る)か。"""
+    return code in SYNTHETICS
+
+
+def is_etf(code: str) -> bool:
+    """米国の追加銘柄のうちの ETF か(会社指標を取らない)。"""
+    return code in US_EXTRAS and US_EXTRAS[code][1] == US_ETF_MARKET
 
 
 def us_code(ticker: str) -> str:
@@ -324,8 +379,8 @@ def us_code(ticker: str) -> str:
 
 
 def is_index(code: str) -> bool:
-    """指数か(通貨の値ではなく、ポイント)。"""
-    return code in US_INDICES
+    """指数か(通貨の値ではなく、ポイント)。合成の指標(日経平均 ドル建て)も指数として扱う。"""
+    return code in US_INDICES or code in SYNTHETICS
 
 
 def display_code(code: str) -> str:
@@ -339,6 +394,8 @@ def display_code(code: str) -> str:
         return code[len(COMMODITY_PREFIX):]
     if is_rate(code):
         return code[len(RATE_PREFIX):]
+    if code in SYNTHETICS:
+        return SYNTHETICS[code][2]
     return yahoo_ticker(code) if market_of(code) is US else code
 
 

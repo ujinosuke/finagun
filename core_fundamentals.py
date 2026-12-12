@@ -82,7 +82,7 @@ import pandas as pd
 import yaml
 import yfinance as yf
 
-from core_markets import JP, US, is_index, market_of, yahoo_ticker
+from core_markets import JP, US, is_etf, is_index, market_of, yahoo_ticker
 from core_settings import APP_DIR, acquire_lock, current_settings, data_root, release_lock
 
 FUNDAMENTALS_DIR = data_root() / "fundamentals_database"
@@ -512,6 +512,11 @@ def local_metrics(f: Fundamentals, price: float | None) -> dict:
     price = _number(price)
     if price is None or price <= 0:
         return values
+    if f.currency != market_of(f.code).currency:
+        # 決算の通貨が株価の通貨と違う(ADR の TSM は台湾ドル、ASML はユーロ、PDD は人民元 など)ときは、
+        # 株価で割る指標(PER・PBR・時価総額・EV 系・配当利回り)は出さない。為替と ADR の比率
+        # (TSM は 1 ADR = 普通株 5 株)をそろえられず、桁違いの値になるため。ROE・利益率などの比率は通貨によらないので出す
+        return values
     values["per"] = _ratio(price, eps_of(f, latest))
     recent = f.annual[-AVERAGE_EPS_YEARS:]
     # 赤字の期(EPS がマイナス)も平均に入れる(eps_of は分母の株式数だけを見るので、純利益のマイナスは残る)
@@ -644,9 +649,9 @@ def screening_values(code: str, price: float | None, directory: Path | None = No
 
 
 def supported(code: str) -> bool:
-    """会社指標を取る銘柄か(東証の銘柄と、指数を除く米国の銘柄)。"""
+    """会社指標を取る銘柄か(東証の銘柄と、指数・ETF を除く米国の銘柄。ADR の TSM は取る)。"""
     market = market_of(code)
-    return market is JP or (market is US and not is_index(code))
+    return market is JP or (market is US and not is_index(code) and not is_etf(code))
 
 
 # ---- まとめて取得・状況 ----
@@ -664,10 +669,10 @@ def jp_listed_codes() -> list[str]:
 
 
 def us_listed_codes() -> list[str]:
-    """米国の銘柄一覧(U2612.csv など)のうち、株式(指数を除く)のキー。一覧がなければ空。"""
+    """米国の銘柄一覧(U2612.csv など)のうち、株式(指数・追加の ETF を除く)のキー。一覧がなければ空。"""
     from core_gather import latest_listed_stocks_csv, listed_codes  # 一覧を使うときだけ読む
     try:
-        return [code for code in listed_codes(latest_listed_stocks_csv(US)) if not is_index(code)]
+        return [code for code in listed_codes(latest_listed_stocks_csv(US)) if supported(code)]
     except FileNotFoundError:
         return []
 
@@ -926,10 +931,14 @@ def _self_test() -> None:
     assert not ev_applicable("Financials", "S&P 500", "Reinsurance") and not ev_applicable("Real Estate", "S&P 500", "Retail REITs")
     assert ev_applicable("Financials", "S&P 500", "Insurance Brokers") and ev_applicable("Information Technology", "S&P 500", "Semiconductors")
     assert not ev_applicable("Financials", "S&P 500", "Consumer Finance")
-    odd = Fundamentals("U_BRK-B", annual=[AnnualPeriod("2025-12-31", {}, {"net_income": 1000.0, "shares": 1.0})],
+    odd = Fundamentals("U_BRK-B", "USD", annual=[AnnualPeriod("2025-12-31", {}, {"net_income": 1000.0, "shares": 1.0})],
                        snapshot={"shares_outstanding": 1000})
     assert metrics(odd, 10.0, "local").values["per"] == 10  # 期の株式数が桁違いなら、今の発行済株式数で割る
+    # 決算の通貨が株価の通貨と違う(ADR など)ときは、株価で割る指標を出さない(比率は出す)
+    adr = Fundamentals("U_TSM", "TWD", annual=annual)
+    assert metrics(adr, 120.0, "local").values["per"] is None and metrics(adr, 120.0, "local").values["roe"] is not None
     assert supported("7203") and supported("U_AAPL") and not supported("U_GSPC") and not supported("F_USDJPY")
+    assert supported("U_TSM") and not supported("U_SOXL") and not supported("U_N225USD")  # ETF・合成の指標は取らない
     assert normalize({"balance": {"Ordinary Shares Number": 0}})["shares"] is None
     # 赤字の直近期は PER を出さない。平均 EPS が 0 以下なら平均 EPS PER も出さない
     loss = Fundamentals("1", annual=[AnnualPeriod(p.end, p.raw, {**p.normalized, "net_income": -1, "shares": 10})

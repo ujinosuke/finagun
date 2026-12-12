@@ -45,6 +45,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
@@ -55,8 +56,8 @@ except ImportError:
     yf_shared = None
 
 from core_markets import (
-    COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_MARKETS, US, Market, code_of_csv, csv_name, csv_pattern, display_code, market_codes, market_of,
-    parse_code, yahoo_ticker,
+    COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_MARKETS, SYNTHETICS, US, Market, code_of_csv, csv_name, csv_pattern, display_code,
+    is_synthetic, market_codes, market_of, parse_code, session_of, yahoo_ticker,
 )
 from core_settings import APP_DIR, acquire_lock, data_root, release_lock
 
@@ -205,11 +206,13 @@ def load_last_row(csv_path: Path) -> pd.Series | None:
     return pd.Series(values, index=COLUMNS, name=pd.Timestamp(fields[0]))
 
 
-def clean(raw: pd.DataFrame, market: Market = JP) -> pd.DataFrame:
+def clean(raw: pd.DataFrame, market: Market = JP, session: tuple[ZoneInfo, int] | None = None) -> pd.DataFrame:
     """yfinance から受け取った 1 銘柄分のデータを、保存する形に整える。
 
     日付は取引所の時間帯の日付(yfinance が取引所の時間帯で返すので、時間帯を外すだけ)。
     指数は出来高がない(NaN・0)ことがあるので、0 として保存する。
+    session: 当日の足が確定したかの判定に使う (時間帯、ready_hour)。なければ市場の値
+    (香港・東証の指数は取引所の値。core_markets.session_of)。
     """
     df = raw[COLUMNS].dropna(subset=["Close"]).copy()
     if df.index.tz is not None:
@@ -229,8 +232,9 @@ def clean(raw: pd.DataFrame, market: Market = JP) -> pd.DataFrame:
         df = df[df.index.dayofweek < 5]  # 週末(土・日)の足は作らない(FX の週は月曜の朝から土曜の朝まで)
 
     # 取引時間中や引け直後は当日の足が未確定なので除く(取引所の時刻で判定する)
-    now = datetime.now(market.timezone)
-    if now.hour < market.ready_hour:
+    timezone, ready_hour = session or (market.timezone, market.ready_hour)
+    now = datetime.now(timezone)
+    if now.hour < ready_hour:
         df = df[df.index.date < now.date()]
     return df
 
@@ -263,7 +267,8 @@ def download(codes: list[str], start: str) -> tuple[dict[str, pd.DataFrame], dic
     reasons = {code: short_reason(errors[ticker]) for code, ticker in zip(codes, tickers) if ticker in errors}
     available = set(raw.columns.get_level_values(0)) if not raw.empty else set()
     frames = {
-        code: clean(raw[ticker], market_of(code)) if ticker in available else pd.DataFrame(columns=COLUMNS)
+        code: clean(raw[ticker], market_of(code), session_of(code)) if ticker in available
+        else pd.DataFrame(columns=COLUMNS)
         for code, ticker in zip(codes, tickers)
     }
     return frames, reasons
@@ -404,7 +409,54 @@ def gather(codes: list[str], on_progress: Callable[[int, int], None] | None = No
         release_lock(GATHER_LOCK)
 
 
+def build_synthetic(code: str) -> str:
+    """合成の指標(core_markets.SYNTHETICS)の CSV を、保存済みの 2 つの株価 CSV から作り直す。結果のメッセージを返す。
+
+    始値・高値・安値・終値をそれぞれ 分子 ÷ 分母 で計算し、両方に値がある日だけを残す(欠けた日は作らない)。
+    割った値では高値・安値の大小が入れ替わることがあるので、4 つの値の最大・最小を高値・安値にする。出来高は 0。
+    毎回全期間を作り直す(どちらかの過去の値が取り直されても合う)。
+    """
+    numerator, denominator = SYNTHETICS[code][:2]
+    sources = {source: load_saved(csv_path_for(source)) for source in (numerator, denominator)}
+    missing = [display_code(source) for source, df in sources.items() if df is None]
+    if missing:
+        return f"[失敗] 元の株価データがありません({'・'.join(missing)})"
+    a, b = sources[numerator], sources[denominator]
+    dates = a.index.intersection(b.index)
+    ratio = a.loc[dates, PRICE_COLUMNS] / b.loc[dates, PRICE_COLUMNS]
+    ratio = ratio.replace([float("inf"), float("-inf")], float("nan")).dropna()
+    if ratio.empty:
+        return "[失敗] 両方に値がある日がありません"
+    df = pd.DataFrame(index=ratio.index)
+    df["Open"], df["Close"] = ratio["Open"], ratio["Close"]
+    df["High"], df["Low"] = ratio.max(axis=1), ratio.min(axis=1)
+    df = df[PRICE_COLUMNS].round(4)
+    df["Volume"] = 0
+    df.index.name = "Date"
+    path = csv_path_for(code)
+    previous = load_last_row(path)
+    df.to_csv(path)
+    if previous is not None and previous.name == df.index[-1] and same_prices(previous, df.iloc[-1]):
+        return "[最新] 更新分はありません"
+    return f"[合成] {len(df)} 日分 ({df.index[0]:%Y-%m-%d} - {df.index[-1]:%Y-%m-%d})"
+
+
 def _gather(codes: list[str], gatherer: Gatherer) -> Gatherer:
+    # 合成の指標(日経平均 ドル建て)は Yahoo から取らず、ほかの銘柄を取り終えたあとで保存済みの CSV から作る
+    synthetics = [code for code in codes if is_synthetic(code)]
+    codes = [code for code in codes if code not in synthetics]
+    _gather_prices(codes, gatherer)
+    for code in synthetics:
+        gatherer.check_cancel()
+        try:
+            gatherer.results[code] = build_synthetic(code)
+        except (OSError, ValueError, KeyError) as e:
+            gatherer.results[code] = f"[失敗] 合成できません({short_reason(e)})"
+        gatherer._progress()
+    return gatherer
+
+
+def _gather_prices(codes: list[str], gatherer: Gatherer) -> Gatherer:
     # 日本国債の利回りは yfinance にないので、財務省の CSV から取る(core_rates.py。全年限まとめて 1 回)
     jp_rates = [code for code in codes if market_of(code) is RATE_JP]
     if jp_rates:

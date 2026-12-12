@@ -49,6 +49,12 @@
                                 合図の日がないので ▼ の印は付けない(期間の終わりは最新のデータの日)。
                                 列数(1 - 3)はスクリーニングと共通の全体設定(settings.json の thumbnail_columns)。
                                 画像か「チャートへ」で、その銘柄を選んで個別の表示に切り替える
+    入出力          「入出力」ボタンのメニュー(core_watchlist_io.py)。
+                    エクスポート  選択中のグループ、または全グループを CSV(グループ,コード,銘柄名,ハート,上げ,下げ。
+                                  UTF-8 BOM 付きで Excel で開ける)に書き出す。保有一覧は書き出さない
+                    インポート    エクスポートした CSV か、コードだけのテキスト・CSV(7203・AAPL・USDJPY などの混在可)を
+                                  取り込む。グループの列がない行は、確認の画面で選んだグループに入れる。
+                                  取り込む前に、追加されるグループと銘柄数・取り込めない行を確認に出す
     印              グループの表示で、♥ ハート / ▲ 上げ / ▼ 下げ を付け外しする(いいね は出さない)。
                     上げと下げはどちらか 1 つ(もう一度押すと外れる)。印は銘柄ごとに watchlist.json の
                     marks に保存し、次の起動でも残る(同じ銘柄なら、どのグループでも同じ印)
@@ -57,9 +63,11 @@
 import os
 import sys
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from datetime import date
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from gui_theme import apply_theme
+from gui_theme import PAD, apply_theme
 from core_chartstore import migrate_drawings
 from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, load_settings, update_settings
@@ -69,10 +77,11 @@ from core_gather import csv_path_for, load_saved, resolve_code
 from core_markets import display_code, format_change, format_price, is_fx, is_rate
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
-    HOLDINGS_LIST, WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
+    HOLDINGS_LIST, RESERVED_NAMES, WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
     parse_groups, parse_marks, read_watchlist, remove_codes, rename_group, set_marks, watchlist_mtime,
     write_selected,
 )
+from core_watchlist_io import apply_import, code_resolver, parse_import, plan_import, read_import_text, write_export
 from gui_menu import SHOWING, MenuAction, bind_tree, popup_stock_menu
 from gui_thumbgrid import ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import StockSearchBox
@@ -111,6 +120,70 @@ def migrate_chart_state(chart: dict) -> None:
             update_settings(**changes)
     except OSError:
         pass  # 引き継げなくても、ウォッチリストは使える(次の起動でもう一度試す)
+
+
+def safe_file_name(name: str) -> str:
+    """グループの名前を、ファイル名に使える形にする(使えない文字は _ に)。"""
+    return "".join("_" if c in '\\/:*?"<>|' else c for c in name).strip() or "group"
+
+
+class ImportDialog(tk.Toplevel):
+    """インポートの確認。グループの列がない行の取り込み先を選び、追加されるグループと銘柄数を見てから取り込む。
+
+    result は取り込むときの予定(core_watchlist_io.ImportPlan)。取り消したときは None。
+    """
+
+    def __init__(self, parent, file_name: str, group_names: list[str], default: str, plan_for,
+                 needs_group: bool):
+        super().__init__(parent)
+        self.title("ウォッチリストのインポート")
+        self.transient(parent.winfo_toplevel())
+        self.resizable(False, False)
+        self.plan_for = plan_for
+        self.result = None
+        frame = ttk.Frame(self, padding=PAD * 2)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"{file_name} を取り込みます。", justify="left").pack(side="top", anchor="w")
+        self.group_var = tk.StringVar(value=default)
+        if needs_group:
+            row = ttk.Frame(frame)
+            row.pack(side="top", fill="x", pady=(PAD, 0))
+            ttk.Label(row, text="グループの指定がない銘柄の取り込み先(新しい名前を入力すると作ります)").pack(
+                side="top", anchor="w")
+            box = ttk.Combobox(row, textvariable=self.group_var, values=group_names, width=30)
+            box.pack(side="top", anchor="w", pady=(4, 0))
+            box.bind("<<ComboboxSelected>>", lambda e: self._update())
+            box.bind("<KeyRelease>", lambda e: self._update())
+        self.summary_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self.summary_var, justify="left", wraplength=520).pack(
+            side="top", anchor="w", pady=(PAD, PAD))
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="top", anchor="e")
+        self.ok_button = ttk.Button(buttons, text="取り込む", style="Accent.TButton", command=self._accept)
+        self.ok_button.pack(side="left")
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="left", padx=(4, 0))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.plan = None
+        self._update()
+        self.grab_set()
+        self.wait_window()
+
+    def _update(self) -> None:
+        """取り込み先に合わせて、予定を作り直して出す。"""
+        name = self.group_var.get().strip()
+        if name in RESERVED_NAMES or not name:
+            self.plan = None
+            self.summary_var.set("取り込み先のグループを選んでください(固定のグループには取り込めません)。")
+            self.ok_button.state(["disabled"])
+            return
+        self.plan = self.plan_for(name)
+        self.summary_var.set(self.plan.summary())
+        self.ok_button.state(["disabled"] if self.plan.empty else ["!disabled"])
+
+    def _accept(self) -> None:
+        if self.plan is not None and not self.plan.empty:
+            self.result = self.plan
+            self.destroy()
 
 
 class WatchlistFrame(ttk.Frame):
@@ -210,6 +283,15 @@ class WatchlistFrame(ttk.Frame):
                            state="readonly", width=3)
         box.pack(side="left")
         box.bind("<<ComboboxSelected>>", lambda e: self._on_columns())
+        # グループの書き出し・取り込み(CSV)
+        io_button = ttk.Menubutton(bar, text="入出力")
+        menu = tk.Menu(io_button, tearoff=False)
+        menu.add_command(label="選択中のグループをエクスポート…", command=lambda: self.export_groups(all_groups=False))
+        menu.add_command(label="全グループをエクスポート…", command=lambda: self.export_groups(all_groups=True))
+        menu.add_separator()
+        menu.add_command(label="インポート…", command=self.import_groups)
+        io_button.configure(menu=menu)
+        io_button.pack(side="right")
 
     def _build_search(self, parent):
         self.search = StockSearchBox(
@@ -459,6 +541,72 @@ class WatchlistFrame(ttk.Frame):
             return
         if self._apply(move_code, self.group["name"], selected[0], step, select=selected[0]):
             self.save()
+
+    # ---- 入出力(CSV) ----
+
+    def export_groups(self, all_groups: bool) -> None:
+        """選択中のグループ(all_groups なら保有一覧を除く全グループ)を CSV に書き出す。"""
+        if not all_groups and self.is_holdings:
+            self.status_var.set("保有一覧は資産管理の保有から自動で作られるので、エクスポートしません。")
+            return
+        groups = [g for g in self.groups if g["name"] != HOLDINGS_LIST] if all_groups else [self.group]
+        stem = "watchlist_all" if all_groups else f"watchlist_{safe_file_name(self.group['name'])}"
+        path = filedialog.asksaveasfilename(
+            parent=self, title="ウォッチリストのエクスポート", initialfile=f"{stem}_{date.today():%Y%m%d}.csv",
+            defaultextension=".csv", filetypes=[("CSV ファイル", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            count = write_export(Path(path), groups, self.marks, self._stock_name)
+        except OSError as e:  # Excel で開いたままのファイルに上書きしようとした、など
+            messagebox.showerror("fina_watchlist", f"保存できません。\n{e}", parent=self)
+            return
+        self.status_var.set(f"{Path(path).name} に {len(groups)} グループ・{count} 銘柄をエクスポートしました。")
+
+    def import_groups(self) -> None:
+        """CSV・テキストのコードを、ウォッチリストに取り込む(取り込む前に確認を出す)。"""
+        path = filedialog.askopenfilename(
+            parent=self, title="ウォッチリストのインポート",
+            filetypes=[("CSV・テキスト", "*.csv *.txt"), ("すべてのファイル", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            items, problems = parse_import(read_import_text(Path(path)))
+        except (OSError, UnicodeDecodeError) as e:
+            messagebox.showerror("fina_watchlist", f"ファイルを読めません。\n{e}", parent=self)
+            return
+        if not items and not problems:
+            self.status_var.set(f"{Path(path).name} に銘柄のコードがありません。")
+            return
+        resolve = code_resolver(set(self.listed.index), lambda code: csv_path_for(code).exists())
+        saved = [g for g in self.groups if g["name"] != HOLDINGS_LIST]
+        default = self.group["name"] if not self.is_holdings else saved[0]["name"]
+
+        def plan_for(group: str):
+            return plan_import(items, problems, saved, self.marks, group, resolve)
+
+        plan = ImportDialog(self, Path(path).name, [g["name"] for g in saved], default, plan_for,
+                            needs_group=any(item.group is None for item in items)).result
+        if plan is None:
+            return
+        try:
+            groups = apply_import(plan)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("fina_watchlist", f"{WATCHLIST_PATH.name} に保存できません。\n{e}", parent=self)
+            return
+        self.saved_mtime = watchlist_mtime()
+        marks = load_marks()
+        self.marks.clear()  # 格子と共有している辞書なので、中身を入れ替える
+        self.marks.update(marks)
+        target = next(iter(plan.additions), self.group["name"])
+        self._set_groups(self._with_holdings(groups), target, None)
+        self._refresh_grid()
+        self.save()
+        skipped = f"、取り込めない行 {len(plan.problems)}" if plan.problems else ""
+        self.status_var.set(f"{plan.added} 銘柄を取り込みました(新しいグループ {len(plan.new_groups)}、"
+                            f"印 {len(plan.marks)}、登録済み {plan.duplicates}{skipped})。")
 
     # ---- 銘柄の一覧 ----
 

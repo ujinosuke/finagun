@@ -60,7 +60,7 @@ from core_gather import (
     GATHER_LOCK, GatherBusy, GatherCancelled, Gatherer, commodity_codes, csv_path_for, gather,
     latest_listed_stocks_csv, listed_codes, load_saved, rate_codes,
 )
-from core_markets import CRYPTO, FX, JP, US
+from core_markets import CRYPTO, FX, JP, SYNTHETICS, US
 from core_settings import APP_DIR, acquire_lock, load_settings, release_lock
 from core_watchlist import load_groups
 
@@ -113,10 +113,20 @@ def prime_codes() -> set[str]:
 
 
 def split_codes(codes: list[str], priority: list[str], prime: set[str]) -> tuple[list[str], list[str]]:
-    """更新する銘柄を (優先, 残り) に分ける。優先は codes にある銘柄だけ。残りはプライムを先に、あとは渡された順。"""
+    """更新する銘柄を (優先, 残り) に分ける。優先は codes にある銘柄だけ。残りはプライムを先に、あとは渡された順。
+
+    優先に合成の指標(日経平均 ドル建て)があれば、元の 2 銘柄(日経平均・ドル円)も優先にする
+    (先に元の株価を新しくしてから合成するため)。
+    """
     targets = list(dict.fromkeys(codes))
     included = set(targets)
-    first = [c for c in priority if c in included]
+    first = []
+    for c in priority:
+        if c in SYNTHETICS:
+            first += [source for source in SYNTHETICS[c][:2] if source in included]
+        if c in included:
+            first.append(c)
+    first = list(dict.fromkeys(first))
     taken = set(first)
     rest = [c for c in targets if c not in taken]
     return first, [c for c in rest if c in prime] + [c for c in rest if c not in prime]
