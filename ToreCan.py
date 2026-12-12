@@ -295,14 +295,25 @@ class DataCard:
         self.latest_label = ttk.Label(body, textvariable=self.latest_var, style="Card.TLabel",
                                       font=fonts(parent)["body_bold"])
         self.latest_label.pack(side="top", anchor="w")
-        ttk.Label(body, textvariable=self.count_var, style="CardMuted.TLabel", justify="left").pack(
+        # いつも出すのは短いまとめ(収録数と、更新が必要な市場・自動取得の問題だけ)。市場ごとの最終日・会社指標・
+        # 自動取得の結果の全文は「詳細」で開く(下のヒートマップが隠れないように。開いた状態は覚えない)
+        self.summary_var = tk.StringVar()
+        self.summary_label = ttk.Label(body, textvariable=self.summary_var, style="CardMuted.TLabel",
+                                       justify="left", wraplength=340)
+        self.summary_label.pack(side="top", anchor="w", pady=(2, 0))
+        self.detail_frame = ttk.Frame(body, style="CardInner.TFrame")  # 「詳細」で出し入れする
+        ttk.Label(self.detail_frame, textvariable=self.count_var, style="CardMuted.TLabel", justify="left").pack(
             side="top", anchor="w", pady=(2, 0))
         # 直近の自動取得の結果(core_update が logs/last_auto_fetch.json に残す)。一度も動いていなければ出さない
         self.auto_var = tk.StringVar()
-        self.auto_label = ttk.Label(body, textvariable=self.auto_var, style="CardMuted.TLabel", justify="left",
-                                    wraplength=340)
+        self.auto_label = ttk.Label(self.detail_frame, textvariable=self.auto_var, style="CardMuted.TLabel",
+                                    justify="left", wraplength=340)
         self.auto_label.pack(side="top", anchor="w", pady=(2, 0))
+        self.detail_shown = False
+        self.detail_button = ttk.Button(header, text="詳細 ▾", command=self.toggle_detail)
+        self.detail_button.pack(side="right")
         line = ttk.Frame(body, style="CardInner.TFrame")
+        self.button_line = line
         line.pack(side="top", fill="x", pady=(PAD2, 0))
         self.update_button = ttk.Button(line, text=" データを更新", image=icon("refresh", 24, "white") or "",
                                         compound="left", style="Accent.TButton", command=self.start_gather)
@@ -316,6 +327,16 @@ class DataCard:
                   justify="left").pack(side="top", anchor="w", pady=(4, 0))
 
     # ---- 状態 ----
+
+    def toggle_detail(self) -> None:
+        """市場ごとの最終日・会社指標・自動取得の結果(詳細)を出し入れする。"""
+        self.detail_shown = not self.detail_shown
+        if not self.detail_shown:
+            self.detail_frame.pack_forget()
+            self.detail_button.configure(text="詳細 ▾")
+        else:
+            self.detail_frame.pack(side="top", fill="x", before=self.button_line)
+            self.detail_button.configure(text="詳細 ▴")
 
     def check_status(self) -> None:
         """株価データの状態を別のスレッドで調べる(各 CSV の末尾を読むので、数秒かかることがある)。"""
@@ -356,7 +377,9 @@ class DataCard:
             self.latest_label.configure(foreground=WARNING)
             self.count_var.set("「データを更新」で全銘柄を取得してください(初回は時間がかかります)。\n"
                                f"フォルダ: {core_gather.STOCK_DATABASE_DIR}")
+            pending = None
         else:
+            pending = []  # 更新が必要な市場(まとめの行に出す)
             state = "✓ 最新です" if status.up_to_date else f"更新が必要です({status.expected} まで)"
             self.latest_var.set(f"最終日  {status.latest}   {state}")
             self.latest_label.configure(foreground=TEXT if status.up_to_date else WARNING)
@@ -371,12 +394,14 @@ class DataCard:
                              + (f"(データのない銘柄 {us.listed_missing:,})" if us.listed_missing else ""))
                 if not us.up_to_date:
                     self.latest_label.configure(foreground=WARNING)
+                    pending.append("米国")
             if rates:  # 金利(国債の利回り)。日本国債は財務省の公表が 1 営業日遅れるのを見込んで判定
                 parts = [f"{m.name.removesuffix('金利')} {s.latest or 'なし'}" for m, s in zip(RATE_MARKETS, rates)]
                 fresh = all(s.up_to_date for s in rates)
                 notes.append(f"金利  最終日 {' / '.join(parts)}  {'✓ 最新' if fresh else '更新が必要'}")
                 if not fresh:
                     self.latest_label.configure(foreground=WARNING)
+                    pending.append("金利")
             # FX(ロンドンの日付)・コモディティ(東部時間)・暗号通貨(UTC の日付。週末もある)。当日の足は確定してから
             for market, other in others or []:
                 unit = "ペア" if market is FX else "銘柄"
@@ -385,6 +410,7 @@ class DataCard:
                              + (f"(データのない{unit} {other.listed_missing:,})" if other.listed_missing else ""))
                 if not other.up_to_date:
                     self.latest_label.configure(foreground=WARNING)
+                    pending.append(market.name)
             # 会社指標(決算など。東証・米国)。足りない分は、データ更新のたびに少しずつ取る
             for name, fund in zip(("", "米国 "), funds or []):
                 if not fund.listed:
@@ -396,14 +422,28 @@ class DataCard:
                     text += f"、失敗 {fund.failed:,} 銘柄"
                 notes.append(text)
             self.count_var.set("\n".join(notes))
-        self._show_auto_fetch()
+        self._show_auto_fetch(pending)
         self.home.listed_card.show(status.listed_name)
 
-    def _show_auto_fetch(self) -> None:
-        """直近の自動取得の結果(段階ごと。新しい順)。失敗・停止・エラーがあれば警告の色にする。"""
+    def _show_auto_fetch(self, pending: list[str] | None = None) -> None:
+        """直近の自動取得の結果(段階ごと。新しい順。詳細に出す)と、いつも出すまとめの行。
+
+        まとめの行は、更新が必要な市場(pending。None ならデータがないので出さない)と、問題のあった自動取得の 1 行目。
+        失敗・停止・エラーがあれば警告の色にする。
+        """
         records = sorted(core_update.load_records().values(), key=lambda r: r.get("finished_at", ""), reverse=True)
         self.auto_var.set("\n".join(core_update.describe_record(r) for r in records))
         problem = any(core_update.record_is_problem(r) for r in records)
+        summary = []
+        if pending:
+            summary.append(f"更新が必要: {'・'.join(pending)}")
+        elif pending is not None:
+            summary.append("米国・金利・FX などもそろっています(内訳は「詳細」)")
+        # 問題のあった自動取得は、見出しだけ(「自動取得 12/12 7:02 米国分 一部失敗」。数の内訳は詳細に)
+        summary += [core_update.describe_record(r).split("\n")[0].split("(")[0]
+                    for r in records if core_update.record_is_problem(r)]
+        self.summary_var.set("\n".join(summary))
+        self.summary_label.configure(style="CardWarning.TLabel" if problem or pending else "CardMuted.TLabel")
         self.auto_label.configure(style="CardWarning.TLabel" if problem else "CardMuted.TLabel")
 
     # ---- データ更新 ----
