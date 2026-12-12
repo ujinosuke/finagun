@@ -7,7 +7,7 @@
     上げ方: 変更のたびに 0.1.xxx の xxx(3 桁)を 1 つ上げる(0.1.003 → 0.1.004)。メジャー・マイナーは本人が決めたときだけ上げる。README.md の更新履歴に 1 行足す。
 全体設定(settings.json)
     色の決まり(日本式・海外式)、銘柄比較のベンチマーク・相関の期間、データフォルダの場所、
-    スクリーニングのサムネイル一覧の列数、会社指標の計算方法(その場計算・ネットの値)など。
+    スクリーニングのサムネイル一覧の列数、会社指標の計算方法(その場計算・ネットの値)、自動取得の時刻など。
     各プログラムは起動時に 1 回読む(開いている間にホームで変えても、起動し直すまで反映されない)。
 ロックファイル
     ToreCan.py の二重起動の防止(torecan.lock)と、データ更新の同時実行の防止(gather.lock)に使う。
@@ -53,6 +53,20 @@ NUMBER_RANGES = {
     "fundamentals_refresh_days": (1, 365),
     "fundamentals_update_limit": (0, 10000),
 }
+# 時刻の設定("HH:MM")。形の違う値は既定値にする("7:00" は "07:00" にそろえる)
+TIME_SETTINGS = ("auto_fetch_jp_time", "auto_fetch_us_time")
+
+
+def parse_time(text) -> str | None:
+    """"7:00"・"17:30" の形の時刻を "07:00"・"17:30" にそろえる。時刻でなければ None。"""
+    if not isinstance(text, str):
+        return None
+    hour, sep, minute = text.strip().partition(":")
+    if not sep or not hour.isdigit() or not minute.isdigit() or len(minute) != 2 or len(hour) > 2:
+        return None
+    if not (0 <= int(hour) <= 23 and 0 <= int(minute) <= 59):
+        return None
+    return f"{int(hour):02d}:{minute}"
 
 
 def app_title(name: str) -> str:
@@ -76,6 +90,10 @@ class Settings:
     fundamentals_source: str = "local"  # 会社指標の計算方法("local" その場計算 / "yahoo" ネットの値。core_fundamentals.py)
     fundamentals_refresh_days: int = 30  # 会社指標を取り直す、取得からの日数(データ更新・銘柄比較。core_update.py)
     fundamentals_update_limit: int = 200  # データ更新 1 回で、ウォッチリスト・保有以外に取る会社指標の銘柄数の上限
+    # 自動取得(Windows のタスクスケジューラで、毎日決まった時刻に core_update.py を動かす。core_autofetch.py)
+    auto_fetch: bool = False             # 自動取得をするか
+    auto_fetch_jp_time: str = "17:00"    # 日本の分(東証の株価 + 会社指標)を取る時刻
+    auto_fetch_us_time: str = "07:00"    # 米国の分(米国株・金利・FX・コモディティ・暗号通貨 + 米国の会社指標)を取る時刻
 
 
 CHART_DEFAULT_KEYS = {  # chart_defaults の項目 -> 値の型
@@ -106,6 +124,9 @@ def parse_settings(data) -> Settings:
                 if isinstance(value, dict):
                     values[f.name] = {k: v for k, v in value.items()
                                       if k in CHART_DEFAULT_KEYS and type(v) is CHART_DEFAULT_KEYS[k]}
+            elif f.name in TIME_SETTINGS:
+                if (time := parse_time(value)) is not None:
+                    values[f.name] = time
             elif f.name in NUMBER_RANGES:
                 low, high = NUMBER_RANGES[f.name]
                 if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
@@ -287,6 +308,14 @@ def _self_test() -> None:
         assert load_settings(path).fundamentals_source == "yahoo"
         path.write_text('{"fundamentals_source": "web"}', encoding="utf-8")
         assert load_settings(path).fundamentals_source == "local"
+        path.write_text('{"auto_fetch": true, "auto_fetch_jp_time": "16:45", "auto_fetch_us_time": "6:30"}',
+                        encoding="utf-8")
+        loaded = load_settings(path)
+        assert (loaded.auto_fetch, loaded.auto_fetch_jp_time, loaded.auto_fetch_us_time) == (True, "16:45", "06:30")
+        path.write_text('{"auto_fetch": 1, "auto_fetch_jp_time": "25:00", "auto_fetch_us_time": "7時"}', encoding="utf-8")
+        loaded = load_settings(path)
+        assert (loaded.auto_fetch, loaded.auto_fetch_jp_time, loaded.auto_fetch_us_time) == (False, "17:00", "07:00")
+        assert parse_time("7:05") == "07:05" and parse_time("12:5") is None and parse_time(" 23:59 ") == "23:59"
         assert market_colors(Settings()) == (GREEN, RED) and market_colors(Settings("japan")) == (RED, GREEN)
 
         lock = Path(directory) / "test.lock"

@@ -18,14 +18,16 @@
                     日米の国債の利回り(金利。core_rates.py)も一緒に更新し、米国・日本の最終日を出す。
                     ウォッチリスト・保有資産の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
                     会社指標(決算など。core_fundamentals.py)は、古い・未取得の銘柄を 1 回に上限の数まで取る。
-                    会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す
+                    会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す。
+                    自動取得(core_update.py --stage jp / us)が動いていれば、直近の結果も出す(失敗・停止は警告の色)
     銘柄一覧       最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
                     listed_stocks に JPX の data_j.xlsx が置かれていれば、ホームを開いたとき(株価データを
                     調べるとき)に、その「日付」の年月の CSV(T2611.csv など)を自動で作る
     ヒートマップ    四角の大きさ = 評価額、色 = 前日比(または含み損益率)。業種ごとにまとめる。
                     ダブルクリックでその銘柄のチャートを開く
     設定            全プログラム共通の設定(settings.json): 色の決まり(海外式・日本式)、ベンチマーク、
-                    相関の期間、データフォルダ。開いているプログラムは、起動し直すと反映される。
+                    相関の期間、データフォルダ、自動取得(オン・オフと時刻。保存するとタスクスケジューラに反映する。
+                    core_autofetch.py)。開いているプログラムは、起動し直すと反映される。
                     「初期化」のタブで、プログラムごと・すべての保存ファイルを初期化できる
                     (消すのではなく backup フォルダに移す。株価データと銘柄一覧は消さない)
 
@@ -49,6 +51,7 @@ from datetime import date, datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import core_autofetch
 import core_fundamentals
 import core_gather
 import core_listup_stocks
@@ -60,7 +63,7 @@ from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
 from core_reset import NOTHING_SAVED, RESET_TARGETS, existing_files, reset
 from core_settings import (
     APP_DIR, COLOR_SCHEMES, Settings, __version__, acquire_lock, data_root, is_japan_style, load_settings,
-    market_colors, profit_colors, release_lock, update_settings,
+    market_colors, parse_time, profit_colors, release_lock, update_settings,
 )
 from gui_chart import CONDITIONS, OSCILLATORS, TIMEFRAMES, chart_defaults
 from gui_help import attach as attach_help
@@ -282,6 +285,11 @@ class DataCard:
         self.latest_label.pack(side="top", anchor="w")
         ttk.Label(body, textvariable=self.count_var, style="CardMuted.TLabel", justify="left").pack(
             side="top", anchor="w", pady=(2, 0))
+        # 直近の自動取得の結果(core_update が logs/last_auto_fetch.json に残す)。一度も動いていなければ出さない
+        self.auto_var = tk.StringVar()
+        self.auto_label = ttk.Label(body, textvariable=self.auto_var, style="CardMuted.TLabel", justify="left",
+                                    wraplength=340)
+        self.auto_label.pack(side="top", anchor="w", pady=(2, 0))
         line = ttk.Frame(body, style="CardInner.TFrame")
         line.pack(side="top", fill="x", pady=(PAD2, 0))
         self.update_button = ttk.Button(line, text=" データを更新", image=icon("refresh", 24, "white") or "",
@@ -375,7 +383,15 @@ class DataCard:
                     text += f"、失敗 {fund.failed:,} 銘柄"
                 notes.append(text)
             self.count_var.set("\n".join(notes))
+        self._show_auto_fetch()
         self.home.listed_card.show(status.listed_name)
+
+    def _show_auto_fetch(self) -> None:
+        """直近の自動取得の結果(段階ごと。新しい順)。失敗・停止・エラーがあれば警告の色にする。"""
+        records = sorted(core_update.load_records().values(), key=lambda r: r.get("finished_at", ""), reverse=True)
+        self.auto_var.set("\n".join(core_update.describe_record(r) for r in records))
+        problem = any(core_update.record_is_problem(r) for r in records)
+        self.auto_label.configure(style="CardWarning.TLabel" if problem else "CardMuted.TLabel")
 
     # ---- データ更新 ----
 
@@ -383,43 +399,11 @@ class DataCard:
         """銘柄一覧の全銘柄を取得・更新する(別のスレッドで)。"""
         if self.gathering:
             return
-        try:
-            listed_csv = core_gather.latest_listed_stocks_csv()
+        try:  # 東証・米国・金利・FX・コモディティ・暗号通貨(一覧のない市場は飛ばす)
+            codes, target = core_update.stage_codes("all")
         except FileNotFoundError as e:
             messagebox.showerror(APP_NAME, str(e), parent=self.card)
             return
-        codes = core_gather.listed_codes(listed_csv)
-        target = f"{listed_csv.name} の {len(codes):,} 銘柄"
-        try:  # 米国の銘柄一覧があれば、米国株・米国指数も一緒に更新する
-            us_csv = core_gather.latest_listed_stocks_csv(US)
-        except FileNotFoundError:
-            us_csv = None
-        if us_csv is not None:
-            us_codes = core_gather.listed_codes(us_csv)
-            codes += us_codes
-            target += f"と、米国 {us_csv.name} の {len(us_codes):,} 銘柄"
-        rates = core_gather.rate_codes()  # 日米の国債の利回りも一緒に更新する
-        codes += rates
-        target += f"、日米の国債の利回り {len(rates)} 本"
-        try:  # FX のペアの一覧があれば、FX も一緒に更新する
-            fx_csv = core_gather.latest_listed_stocks_csv(FX)
-        except FileNotFoundError:
-            fx_csv = None
-        if fx_csv is not None:
-            fx_codes = core_gather.listed_codes(fx_csv)
-            codes += fx_codes
-            target += f"、FX {fx_csv.name} の {len(fx_codes):,} ペア"
-        commodities = core_gather.commodity_codes()  # コモディティ(決まった 19 本)も一緒に更新する
-        codes += commodities
-        target += f"、コモディティ {len(commodities)} 本"
-        try:  # 暗号通貨の一覧があれば、暗号通貨も一緒に更新する
-            crypto_csv = core_gather.latest_listed_stocks_csv(CRYPTO)
-        except FileNotFoundError:
-            crypto_csv = None
-        if crypto_csv is not None:
-            crypto_codes = core_gather.listed_codes(crypto_csv)
-            codes += crypto_codes
-            target += f"、暗号通貨 {crypto_csv.name} の {len(crypto_codes):,} 銘柄"
         limit = load_settings().fundamentals_update_limit
         if not messagebox.askyesno(
             APP_NAME, f"{target}の株価を取得・更新します。\n"
@@ -813,6 +797,10 @@ class SettingsDialog(tk.Toplevel):
         self.period_var = tk.StringVar(value=settings.corr_period)
         self.dir_var = tk.StringVar(value=settings.data_dir)
         self.help_var = tk.BooleanVar(value=settings.help_tooltips)
+        self.auto_var = tk.BooleanVar(value=settings.auto_fetch)
+        self.auto_jp_var = tk.StringVar(value=settings.auto_fetch_jp_time)
+        self.auto_us_var = tk.StringVar(value=settings.auto_fetch_us_time)
+        self.auto_status_var = tk.StringVar()
         self.check_var = tk.StringVar()
 
         self.notebook = ttk.Notebook(self)
@@ -856,6 +844,7 @@ class SettingsDialog(tk.Toplevel):
         ttk.Checkbutton(line, text="投資用語にマウスを乗せたら、説明を出す", variable=self.help_var).pack(side="left")
         ttk.Label(line, text="  右クリックの「Google で調べる」は、いつでも使えます", style="Muted.TLabel").pack(side="left")
         row += 1
+        row = self._build_auto_fetch(form, row)
         ttk.Label(form, text="データフォルダ").grid(row=row, column=0, sticky="w", padx=(0, PAD2), pady=(PAD2, 4))
         line = ttk.Frame(form)
         line.grid(row=row, column=1, sticky="w", pady=(PAD2, 4))
@@ -924,6 +913,45 @@ class SettingsDialog(tk.Toplevel):
                             "(チャートの「この表示を既定にする」ボタンでも変えられます)。",
                   style="Muted.TLabel").pack(side="top", anchor="w", pady=(4, 0))
         return row + 1
+
+    # ---- 自動取得 ----
+
+    def _build_auto_fetch(self, form, row: int) -> int:
+        """「自動取得」の欄(オン・オフと、日本分・米国分の時刻)。保存するとタスクスケジューラに反映する。次の行番号を返す。"""
+        ttk.Label(form, text="自動取得").grid(row=row, column=0, sticky="nw", padx=(0, PAD2), pady=(PAD2, 4))
+        box = ttk.Frame(form)
+        box.grid(row=row, column=1, sticky="w", pady=(PAD2, 4))
+        line = ttk.Frame(box)
+        line.pack(side="top", anchor="w")
+        ttk.Checkbutton(line, text="毎日決まった時刻に、株価と会社指標を取る", variable=self.auto_var).pack(side="left")
+        line = ttk.Frame(box)
+        line.pack(side="top", anchor="w", pady=(4, 0))
+        ttk.Label(line, text="日本分").pack(side="left")
+        ttk.Entry(line, textvariable=self.auto_jp_var, width=6).pack(side="left", padx=(4, PAD2))
+        ttk.Label(line, text="米国分").pack(side="left")
+        ttk.Entry(line, textvariable=self.auto_us_var, width=6).pack(side="left", padx=(4, PAD2))
+        ttk.Label(line, text="(時:分。日本分は東証、米国分は米国株・金利・FX・コモディティ・暗号通貨)",
+                  style="Muted.TLabel").pack(side="left")
+        ttk.Label(box, textvariable=self.auto_status_var, style="Muted.TLabel", wraplength=560, justify="left").pack(
+            side="top", anchor="w", pady=(4, 0))
+        self.auto_status_var.set("Windows のタスクスケジューラに登録します(保存したときに反映)。"
+                                 "電源の設定の注意は docs/auto-fetch-setup.md。")
+        # 登録の状態は schtasks を呼ぶので、画面が出てから調べる
+        self.after(100, lambda: self.auto_status_var.set(
+            self.auto_status_var.get() + "\n" + core_autofetch.status_text()))
+        return row + 1
+
+    def _apply_auto_fetch(self) -> bool:
+        """自動取得の設定を、タスクスケジューラに反映する。失敗したら理由をこの画面に出して False。"""
+        try:
+            message = core_autofetch.apply()
+        except (core_autofetch.AutoFetchError, OSError, subprocess.SubprocessError) as e:
+            self.auto_status_var.set(f"⚠ 設定は保存しましたが、タスクスケジューラに反映できませんでした。\n{e}")
+            messagebox.showerror(APP_NAME, f"自動取得をタスクスケジューラに反映できませんでした。\n{e}", parent=self)
+            return False
+        if message:
+            self.home.set_message(message)
+        return True
 
     def _chart_defaults_now(self) -> dict:
         return {key: var.get() for key, var in self.chart_vars.items()}
@@ -1054,6 +1082,12 @@ class SettingsDialog(tk.Toplevel):
         return False
 
     def _save(self):
+        times = {name: parse_time(var.get()) for name, var in (("日本分", self.auto_jp_var), ("米国分", self.auto_us_var))}
+        wrong = [name for name, time in times.items() if time is None]
+        if wrong:
+            messagebox.showerror(APP_NAME, f"自動取得の{'・'.join(wrong)}の時刻は 17:00 のように「時:分」で入力してください。",
+                                 parent=self)
+            return
         data_dir = self.dir_var.get().strip()
         if data_dir != self.original.data_dir and not self._check_dir() and not messagebox.askyesno(
             APP_NAME, "データフォルダに listed_stocks・stock_database がありません。このまま保存しますか?", parent=self,
@@ -1062,7 +1096,9 @@ class SettingsDialog(tk.Toplevel):
         try:
             update_settings(color_scheme=self.color_var.get(), benchmark=self.bench_names[self.bench_var.get()],
                             corr_period=self.period_var.get(), data_dir=data_dir,
-                            chart_defaults=self._chart_defaults_now(), help_tooltips=self.help_var.get())
+                            chart_defaults=self._chart_defaults_now(), help_tooltips=self.help_var.get(),
+                            auto_fetch=self.auto_var.get(), auto_fetch_jp_time=times["日本分"],
+                            auto_fetch_us_time=times["米国分"])
         except OSError as e:
             messagebox.showerror(APP_NAME, f"settings.json に保存できません。\n{e}", parent=self)
             return
@@ -1070,6 +1106,8 @@ class SettingsDialog(tk.Toplevel):
         if data_dir != self.original.data_dir:
             message += "データフォルダの変更は、ホームも起動し直すと反映されます。"
         self.home.set_message(message)
+        if not self._apply_auto_fetch():  # 失敗したら、理由を見せるため画面は閉じない
+            return
         self.home.asset_card.refresh()
         self.destroy()
 
